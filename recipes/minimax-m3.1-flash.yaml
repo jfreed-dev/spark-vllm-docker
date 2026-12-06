@@ -1,0 +1,106 @@
+# Recipe: MiniMax-M3.1-Flash-EXL3 (dual DGX Spark, TP=2)
+# MiniMax M3.1-Flash (428B / 23B active, agentic/tool-calling tuned) as the
+# vcruz305 EXL3 SAGE 2.15bpw pack across two Sparks at TP=2, following
+# github.com/tonyd2wild/MiniMax-M3.1-Flash-EXL3-TP2-2x-DGX-Spark (measured:
+# tool-call 33.8 tok/s, code 30.4, prose ~19.8 single-stream; peak aggregate
+# ~78 tok/s at C4; 300k context; ~30 GiB free per node at ready).
+#
+# Why EXL3 and not the official NVFP4 checkpoint: the official QAT weights are
+# ~250 GB (~117 GiB/node) — over the ~103 GiB/node safe budget (0.85 x 121 GiB)
+# once OS/host processes share the pool (measured on this cluster: MiniMax-M2.7
+# at 0.8 with ~61 GB/node weights left only 7.5 GiB available). The 2.15bpw
+# pack is 108.6 GiB total (~54 GiB/node) and is the proven dual-Spark path.
+# This pack is TEXT-ONLY (no vision-tower weights).
+#
+# MANUAL PREREQUISITES — do NOT use --setup / --build-only:
+#   1. Image (both nodes): build vcruz305's pinned image with the two TP2
+#      patches (indexer, then LM head) applied to the vllm-exl3 plugin, per the
+#      tonyd2wild README (his build_image.sh accepts commits on top of the
+#      pins), tag m31-flash-exl3-spark:dev-fdd77361-4ed38d8. Alternative: build
+#      unpatched and bind-mount the patched vllm_exl3/exl3.py (the launcher's
+#      ~/m31tp2/exl3.py trick). Stock vllm-node / vllm-node-b12x will NOT work.
+#   2. Weights: download vcruz305/MiniMax-M3.1-Flash-EXL3-SAGE-2.15bpw pinned
+#      revision 99bf3a57 (~108.6 GiB) — his download_and_verify.sh hashes every
+#      file. One copy suffices if the worker NFS-mounts the head's model dir.
+#
+# BUILT 2026-12-06: image built as dev-fdd77361-03a7bc5
+# (= pin 41fdb7d + both TP2 patches; git-am committer shas differ from
+# tonyd2wild's 4ed38d8, content-equivalent) and retagged to the tag above.
+# Verified pack at ~/models/MiniMax-M3.1-Flash-EXL3-SAGE-2.15bpw — serve with
+# -v $HOME/models:/models and --model /models/MiniMax-M3.1-Flash-EXL3-SAGE-2.15bpw
+# (or the HF id re-downloads 108 GiB into the cache).
+#   3. Consider --earlyoom on launch: on GB10 unified memory a 100+ GiB load
+#      leaves unreclaimable page cache; the reference launcher runs a memory
+#      guard (kill below 700 MiB free) + periodic drop_caches.
+# Then launch with:  ./run-recipe.sh minimax-m3.1-flash
+#
+# If the plugin cannot resolve the model from the HF cache, set
+# VLLM_EXL3_MODEL_DIR to the snapshot path via -e (see m31_tp2.sh).
+
+recipe_version: "1"
+name: MiniMax-M3.1-Flash-EXL3
+description: vLLM serving vcruz305/MiniMax-M3.1-Flash-EXL3-SAGE-2.15bpw on a dual DGX Spark cluster
+
+model: vcruz305/MiniMax-M3.1-Flash-EXL3-SAGE-2.15bpw
+container: m31-flash-exl3-spark:dev-fdd77361-4ed38d8
+
+cluster_only: true
+
+mods: []
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 2
+  gpu_memory_utilization: 0.85
+  max_model_len: 300000
+  max_num_seqs: 6
+  max_num_batched_tokens: 4096
+  block_size: 128
+  kv_cache_memory_bytes: "20000000000"
+  num_speculative_tokens: 3
+  max_cudagraph_capture_size: 24
+
+env:
+  # vcruz305 EXL3 plugin runtime (proven set from m31_tp2.sh)
+  VLLM_EXL3_Q4KV: "1"
+  VLLM_EXL3_INDEXER_MXFP8: "1"
+  VLLM_EXL3_TRIM_AFTER_LAYER: "1"
+  VLLM_EXL3_UMA_POSTLOAD: "1"
+  VLLM_EXL3_ATS_ALIAS: "1"
+  VLLM_EXL3_ATS_ALIAS_EMBED: "1"
+  VLLM_EXL3_DRAFT_VOCAB_META: "1"
+  VLLM_EXL3_TRIM_BEFORE_KV: "1"
+  VLLM_EXL3_MOE_TEMP_ROWS: "512"
+  VLLM_EXL3_PERIODIC_TRIM_S: "30"
+  MIMALLOC_PURGE_DELAY: "0"
+  MIMALLOC_RESET_DELAY: "0"
+  MALLOC_ARENA_MAX: "2"
+  VLLM_TRITON_JIT_WARMUP_NUM_THREADS: "1"
+  TORCHINDUCTOR_COMPILE_THREADS: "1"
+
+command: |
+  vllm serve vcruz305/MiniMax-M3.1-Flash-EXL3-SAGE-2.15bpw \
+      --revision 99bf3a57 \
+      --host {host} \
+      --port {port} \
+      --served-model-name minimax-m3.1-flash \
+      --tensor-parallel-size {tensor_parallel} \
+      --language-model-only \
+      --block-size {block_size} \
+      --disable-hybrid-kv-cache-manager \
+      --max-model-len {max_model_len} \
+      --max-num-seqs {max_num_seqs} \
+      --max-num-batched-tokens {max_num_batched_tokens} \
+      --gpu-memory-utilization {gpu_memory_utilization} \
+      --kv-cache-memory-bytes {kv_cache_memory_bytes} \
+      --kv-cache-dtype nvfp4 \
+      --attention-config '{{"indexer_kv_dtype":"fp8"}}' \
+      --speculative-config '{{"method":"dspark","num_speculative_tokens":{num_speculative_tokens},"attention_backend":"TRITON_ATTN","kv_cache_dtype":"fp8","draft_sample_method":"probabilistic","rejection_sample_method":"block"}}' \
+      --compilation-config '{{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,3,4,8,12,16,24],"mode":0}}' \
+      --max-cudagraph-capture-size {max_cudagraph_capture_size} \
+      --kernel-config '{{"enable_flashinfer_autotune":false}}' \
+      --reasoning-parser minimax_m3 \
+      --tool-call-parser minimax_m3 \
+      --enable-auto-tool-choice \
+      --override-generation-config '{{"max_new_tokens": 32768}}'

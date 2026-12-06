@@ -1,0 +1,109 @@
+# Recipe: DeepSeek-V4.1-Flash-1017 (EXL3, dual DGX Spark)
+# Serves the sfxnz EXL3 pack of deepseek-ai/DeepSeek-V4.1-Flash across two
+# Sparks at TP=2. Modeled on github.com/sfxnz/DeepSeek-V4.1-Flash-EXL3-vLLM-2x-DGX-Spark
+# (round-36 defaults, canonical-e14 image).
+#
+# MANUAL PREREQUISITES — do NOT use --setup / --build-only / --download-only:
+# the runner cannot build this image or pin the model revision.
+#   1. Image (both nodes): clone the sfxnz repo and build per its README:
+#        docker build -f docker/Dockerfile -t dsv41-flash-exl3-sm121:canonical-e14 docker
+#      Or build on the head only, then distribute:
+#        ./build-and-copy.sh -t dsv41-flash-exl3-sm121:canonical-e14 --no-build -c --copy-parallel
+#      Stock vllm-node / vllm-node-b12x images do NOT load DeepseekV41ForCausalLM.
+#   2. Weights (both nodes, ~334 GB each; keep HF xet enabled):
+#        hf download sfxnz/DeepSeek-V4.1-Flash-EXL3 --revision 2.0bpw-mcg-viterbi-lmhead-mxfp8
+#   3. Exclusive GPUs: stop any other --gpus all container on both nodes first.
+# Then launch with:  ./run-recipe.sh deepseek-v4.1-flash
+#
+# Notes:
+# - Engram n-gram memory stays on NVMe (DSV41_ENGRAM_DISK=1); the 511 GB native
+#   checkpoint does not fit 2x Spark UMA, this 2.0bpw pack (~334 GB) does.
+# - Env below is the sfxnz round-35/36 promoted lever set. On older images some
+#   levers self-disarm ("the lever is OFF"); DSV41_P2B_COOP=2 and
+#   DSV41_WOA_PREPACK=1 require the canonical-e14 build.
+# - Max 2 concurrent streams (MAX_NUM_SEQS=2); do not send a third.
+# - Default thinking off (matches sfxnz); a small max_tokens with thinking on
+#   can return empty content.
+
+recipe_version: "1"
+name: DeepSeek-V4.1-Flash-EXL3
+description: vLLM serving sfxnz/DeepSeek-V4.1-Flash-EXL3 (2.0bpw Viterbi + lm_head MXFP8) on a dual DGX Spark cluster
+
+model: sfxnz/DeepSeek-V4.1-Flash-EXL3
+container: dsv41-flash-exl3-sm121:canonical-e14
+
+cluster_only: true
+
+mods: []
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 2
+  max_model_len: 1048576
+  max_num_seqs: 2
+  max_num_batched_tokens: 8192
+  block_size: 64
+  kv_cache_memory: "8589934592"
+  num_speculative_tokens: 3
+
+env:
+  LANGUAGE_MODEL_ONLY: "0"
+  VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+  # Engram on-disk + prefetch/census/gather stack
+  DSV41_ENGRAM_DISK: "1"
+  DSV41_ENGRAM_PREFETCH: "1"
+  DSV41_ENGRAM_GATHER_V2: "1"
+  DSV41_ENGRAM_CENSUS: "1"
+  DSV41_ENGRAM_WILLNEED: "1"
+  DSV41_ENGRAM_NATIVE_STAGE: "1"
+  DSV41_ENGRAM_EARLY_HASH: "1"
+  # lm_head MXFP8 (requires the pinned pack revision)
+  DSV41_LMHEAD_MXFP8: "1"
+  # Memory hygiene bundle
+  DSV41_STREAM_FEED: "1"
+  DSV41_DROP_PAGE_CACHE: "1"
+  DSV41_INDEXER_PREFILL_FACTOR: "1"
+  DSV41_PREFILL_EMPTY_CACHE_TOKENS: "8192"
+  DSV41_PREFILL_EMPTY_CACHE_MEMAVAIL_GIB: "2.5"
+  VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: "256"
+  # Decode levers
+  DSV41_WOA_PREPACK: "1"
+  DSV41_DSPARK_SPARSE_MARKOV: "1"
+  DSV41_DSPARK_SPARSE_MARKOV_TOPK: "1024"
+  # Round-3 kernel bundle (needs canonical-e14)
+  DSV41_P2B_COOP: "2"
+  DSV41_DENSE_GEMV: "1"
+  DSV41_MHC_DET_SPLITS: "16"
+  DSV41_ATTN_T2R_DEDUP: "1"
+  DSV41_SWA_META_FUSED: "1"
+  DSV41_MOE_PREP_FUSED: "1"
+  DSV41_CANDIDATE_MASK_BOUNDED: "1"
+  DSV41_INDEXER_WP_GEMV: "1"
+  # NCCL AR-tail set
+  NCCL_BUFFSIZE: "1048576"
+  NCCL_LL128_BUFFSIZE: "262144"
+  NCCL_PROTO: "^LL128"
+  NCCL_MAX_NCHANNELS: "8"
+
+command: |
+  vllm serve sfxnz/DeepSeek-V4.1-Flash-EXL3 \
+      --revision 2.0bpw-mcg-viterbi-lmhead-mxfp8 \
+      --host {host} \
+      --port {port} \
+      --trust-remote-code \
+      --tensor-parallel-size {tensor_parallel} \
+      --quantization exl3 \
+      --kv-cache-dtype fp8 \
+      --block-size {block_size} \
+      --max-model-len {max_model_len} \
+      --max-num-seqs {max_num_seqs} \
+      --max-num-batched-tokens {max_num_batched_tokens} \
+      --kv-cache-memory {kv_cache_memory} \
+      --speculative-config '{{"method":"dspark","num_speculative_tokens":{num_speculative_tokens}}}' \
+      --tokenizer-mode deepseek_v41 \
+      --tool-call-parser deepseek_v41 \
+      --reasoning-parser deepseek_v41 \
+      --enable-auto-tool-choice \
+      --default-chat-template-kwargs.thinking=false \
+      --default-chat-template-kwargs.reasoning_effort=low
