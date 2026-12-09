@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# Update the Aria vLLM cluster (aria-vllm-recipe.service) from upstream
-# eugr/spark-vllm-docker, then restart it and confirm it serves.
+# Update the Aria vLLM cluster (aria-vllm-recipe.service) from origin, the
+# jfreed-dev fork of eugr/spark-vllm-docker, then restart it and confirm it
+# serves. The fork's main is eugr's main plus fork-only commits; its Sync
+# upstream workflow merges eugr's changes in.
 #
-# Steps: fetch and show upstream changes, fast-forward main, rebuild and copy
-# the image when build inputs changed (tagging the old one :prev on every node
+# Steps: fetch and show new commits, fast-forward main, rebuild and copy the
+# image when build inputs changed (tagging the old one :prev on every node
 # first), optionally re-download the model, dry-run the unit's command, restart
 # the unit, and wait for :8001 to answer with the `local` alias. If the new
 # version does not come up, it rolls back to the old commit and the :prev image,
-# restarts, and exits non-zero.
+# restarts, and exits non-zero. After a successful update, every worker's
+# checkout is moved to the same commit.
 #
-# Local file, kept out of git through .git/info/exclude.
+# Tracked in the fork as local/update-cluster.sh; the repo root holds an
+# untracked symlink to it (ignored through .git/info/exclude).
 #
 # Usage: ./update-cluster.sh [--yes] [--check] [--image] [--model] [--timeout SEC]
 #   --check     show pending upstream changes and exit
@@ -20,7 +24,7 @@
 
 set -euo pipefail
 
-REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 UNIT=aria-vllm-recipe
 LAB="${SPARK_MODEL_LAB:-/home/aria/Repos/spark-model-lab}"
 # Recipe and model come from the active lab profile, which is also what the unit
@@ -44,7 +48,7 @@ while [ $# -gt 0 ]; do
         --image)   FORCE_IMAGE=true ;;
         --model)   GET_MODEL=true ;;
         --timeout) TIMEOUT="${2:?--timeout needs seconds}"; shift ;;
-        -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -106,7 +110,7 @@ CHANGED=$(git diff --name-only "$OLD_SHA" "$NEW_SHA")
 if [ "$OLD_SHA" = "$NEW_SHA" ]; then
     log "main is up to date with origin/main ($(git rev-parse --short HEAD))"
 else
-    log "upstream commits:"
+    log "new commits on origin/main:"
     git --no-pager log --oneline "$OLD_SHA..$NEW_SHA"
     log "files changed:"
     git --no-pager diff --stat "$OLD_SHA" "$NEW_SHA" | tail -n 40
@@ -126,8 +130,22 @@ if ! $ASSUME_YES; then
     [[ "$ans" == [yY]* ]] || { log "aborted"; exit 1; }
 fi
 
-# 2. Fast-forward.
-git merge --ff-only --quiet "$NEW_SHA"
+# 2. Fast-forward. Untracked copies of files the new commit adds (recipes
+# restored by hand from the fork, say) would block it; when a copy matches the
+# commit, move it aside, and put it back if the update is reverted.
+ASIDE=$(mktemp -d)
+while IFS= read -r f; do
+    [ -n "$f" ] && git cat-file -e "$NEW_SHA:$f" 2>/dev/null || continue
+    if cmp -s "$f" <(git show "$NEW_SHA:$f"); then
+        mkdir -p "$ASIDE/$(dirname "$f")"
+        mv -- "$f" "$ASIDE/$f"
+        log "moved untracked $f aside (same as in $(git rev-parse --short "$NEW_SHA"))"
+    fi
+done < <(git ls-files --others --exclude-standard)
+if ! git merge --ff-only --quiet "$NEW_SHA"; then
+    [ -z "$(ls -A "$ASIDE")" ] || cp -a "$ASIDE/." "$REPO/"
+    die "fast-forward to $(git rev-parse --short "$NEW_SHA") failed (an untracked file that differs from the commit, or main has diverged from origin/main); nothing was changed"
+fi
 
 # 3. Image. The running containers keep the old image, so this runs while
 # the current model still serves.
@@ -149,6 +167,10 @@ fi
 revert() {
     log "reverting to $(git rev-parse --short "$OLD_SHA")"
     git reset --quiet --hard "$OLD_SHA"
+    if [ -n "$(ls -A "$ASIDE")" ]; then
+        cp -a "$ASIDE/." "$REPO/"
+        log "restored the untracked files moved aside"
+    fi
     if $TAGGED_PREV; then
         on_all_nodes docker tag "$IMAGE:prev" "$IMAGE"
     fi
@@ -187,5 +209,22 @@ log "restarting $UNIT"
 restart_and_wait || rollback
 
 log "updated to $(git rev-parse --short HEAD)"
+
+# 7. Workers' checkouts. Their containers read recipes and scripts from them
+# (aria-spark2 runs the replica from its own), so move them to the same commit.
+# A worker whose checkout has local changes is reported and left alone.
+for w in "${WORKERS[@]}"; do
+    if ssh "$w" "cd $(printf '%q' "$REPO") && git fetch --quiet origin && git reset --quiet --keep $NEW_SHA"; then
+        log "$w checkout moved to $(git rev-parse --short "$NEW_SHA")"
+    else
+        log "WARNING: could not move the $w checkout to $(git rev-parse --short "$NEW_SHA"); update it by hand"
+    fi
+done
+
+# Once main carries local/update-cluster.sh, the root copy becomes a symlink to it.
+if [ -f local/update-cluster.sh ] && [ ! -L update-cluster.sh ]; then
+    ln -sfn local/update-cluster.sh update-cluster.sh
+    log "update-cluster.sh now links to local/update-cluster.sh"
+fi
 $TAGGED_PREV && log "old image kept as $IMAGE:prev on all nodes; remove it with: docker rmi $IMAGE:prev (on each node)"
 exit 0
