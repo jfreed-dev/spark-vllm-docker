@@ -1,0 +1,77 @@
+# Merge eugr/spark-vllm-docker main into this fork's main, keeping the
+# fork's own commits (extra recipes and local changes) on top.
+#
+# The merge is pushed only if the recipe tests and the per-recipe dry runs
+# pass. A merge conflict or a test failure fails the run and leaves main
+# untouched; resolve it locally, push, and run this workflow again.
+#
+# Pushes made with GITHUB_TOKEN cannot change files under .github/workflows.
+# When upstream edits test-recipes.yml the push step fails with a
+# "workflows permission" error; merge that one by hand from a clone.
+
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '0 10 * * *'   # daily, 10:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream main
+        id: merge
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream https://github.com/eugr/spark-vllm-docker.git
+          git fetch --no-tags upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "main already contains upstream/main ($(git rev-parse --short upstream/main))"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git log --oneline HEAD..upstream/main
+          git merge --no-edit upstream/main -m "Merge upstream eugr/spark-vllm-docker $(git rev-parse --short upstream/main)"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python
+        if: steps.merge.outputs.changed == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Test recipes
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyyaml 'matplotlib>=3.6'
+          chmod +x run-recipe.py run-recipe.sh launch-cluster.sh tests/*.sh
+          python3 tests/test_run_recipe.py
+          ./tests/test_recipes.sh -v
+          for recipe in recipes/*.yaml; do
+            name=$(basename "$recipe" .yaml)
+            echo "dry run: $name"
+            if grep -qE '^cluster_only:[[:space:]]*true' "$recipe"; then
+              ./run-recipe.py "$name" --dry-run -n "10.0.0.1,10.0.0.2"
+            else
+              ./run-recipe.py "$name" --dry-run --solo
+            fi
+          done
+
+      - name: Push
+        if: steps.merge.outputs.changed == 'true'
+        run: git push origin HEAD:main
