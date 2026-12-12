@@ -4,13 +4,15 @@
 # serves. The fork's main is eugr's main plus fork-only commits; its Sync
 # upstream workflow merges eugr's changes in.
 #
-# Steps: fetch and show new commits, fast-forward main, rebuild and copy the
-# image when build inputs changed (tagging the serving image :prev, plus a
-# dated keep tag, on every node first), optionally re-download the model, dry-run the unit's command, restart
-# the unit, and wait for :8001 to answer with the `local` alias. If the new
-# version does not come up, it rolls back to the old commit and the :prev image,
-# restarts, and exits non-zero. After a successful update, every worker's
-# checkout is moved to the same commit.
+# Steps: fetch and show new commits; when the image is to be rebuilt, record
+# the image each node serves before changing anything; fast-forward main;
+# rebuild and copy the image (first tagging each node's serving image :prev,
+# plus a dated keep tag); optionally re-download the model; dry-run the unit's
+# command; restart the unit and wait for :8001 to answer with the `local`
+# alias. A failure after the fast-forward reverts to the old commit and the
+# :prev images; if the new version does not come up, it also restarts on them
+# and exits non-zero. After a successful update, every worker's checkout is
+# moved to the same commit.
 #
 # Tracked in the fork as local/update-cluster.sh; the repo root holds an
 # untracked symlink to it (ignored through .git/info/exclude).
@@ -48,7 +50,7 @@ while [ $# -gt 0 ]; do
         --image)   FORCE_IMAGE=true ;;
         --model)   GET_MODEL=true ;;
         --timeout) TIMEOUT="${2:?--timeout needs seconds}"; shift ;;
-        -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -66,18 +68,79 @@ IFS=, read -r -a NODES <<< "${CLUSTER_NODES:?CLUSTER_NODES missing from .env}"
 WORKERS=()
 for n in "${NODES[@]}"; do [ "$n" = "${LOCAL_IP:-}" ] || WORKERS+=("$n"); done
 
-on_all_nodes() {  # run a command here and on every worker
-    "$@"
-    for w in "${WORKERS[@]}"; do ssh "$w" "$(printf '%q ' "$@")"; done
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
+node_name() { [ "$1" = - ] && echo "this host" || echo "$1"; }
+run_on() {  # run_on <node> cmd...: here when node is "-", otherwise over ssh
+    local node="$1"; shift
+    if [ "$node" = - ]; then "$@"; else ssh "${SSH_OPTS[@]}" "$node" "$(printf '%q ' "$@")"; fi
+}
+on_all_nodes() {  # run a command here and on every worker; stop on the first failure
+    local n
+    for n in - "${WORKERS[@]}"; do
+        run_on "$n" "$@" || die "on $(node_name "$n"): '$*' failed"
+    done
+}
+
+serves_local() {  # serves_local <base url>: /v1/models lists the `local` alias
+    curl -sf -m 5 "$1/v1/models" \
+        | python3 -c 'import json,sys; sys.exit(0 if "local" in {m["id"] for m in json.load(sys.stdin)["data"]} else 1)' \
+        2>/dev/null
+}
+
+# The image tag must be a bare repository name, since :prev and the keep tags
+# are appended to it. A profile that passes its own -t to the recipe serves a
+# different image from the recipe's `container`, which this script would not
+# rebuild.
+case "$IMAGE" in
+    ""|*:*|*/*) die "recipe $RECIPE's container '$IMAGE' is not a bare local image name; update this image by hand" ;;
+esac
+for a in "${RECIPE_ARGS[@]}"; do
+    case "$a" in -t|--tag|-t=*|--tag=*) die "the active profile overrides the image with $a; update this image by hand" ;; esac
+done
+
+# Build flags come from the recipe's build_args, as run-recipe.py passes them
+# (the vllm-node-b12x recipes set --exp-b12x). With no flags, build-and-copy.sh
+# pulls eugr's prebuilt image instead of building, so a recipe without
+# build_args gets --use-wheels: a local runner build from the published vLLM
+# wheels. The serving vllm-node image, 7f570da (2026-12-01), has no registry
+# digest and carries a vLLM wheel stamped 2026-11-30, which fits that path.
+BUILD_ARGS_TXT=$(python3 -c 'import sys, yaml; print("\n".join(yaml.safe_load(open(sys.argv[1])).get("build_args") or []))' "$REPO/recipes/$RECIPE.yaml") \
+    || die "could not read build_args from recipes/$RECIPE.yaml"
+BUILD_ARGS=()
+[ -z "$BUILD_ARGS_TXT" ] || mapfile -t BUILD_ARGS <<< "$BUILD_ARGS_TXT"
+[ ${#BUILD_ARGS[@]} -gt 0 ] || BUILD_ARGS=(--use-wheels)
+
+# vLLM containers a node may run: the split replica's name from the lab's
+# replica profile, then the cluster name (head and tp2 worker).
+CLUSTER_CONTAINER="${CONTAINER_NAME:-vllm_node}"
+REPLICA_CONTAINER=""
+if [ -n "${REPLICA_PROFILE:-}" ] && [ -f "$LAB/profiles/$REPLICA_PROFILE.env" ]; then
+    # shellcheck disable=SC1090
+    REPLICA_CONTAINER=$(RECIPE_ARGS=(); . "$LAB/profiles/$REPLICA_PROFILE.env"
+        for ((i = 0; i < ${#RECIPE_ARGS[@]}; i++)); do
+            if [ "${RECIPE_ARGS[i]}" = --name ]; then echo "${RECIPE_ARGS[i + 1]:-}"; fi
+        done)
+fi
+SERVING_CONTAINERS=()
+[ -z "$REPLICA_CONTAINER" ] || SERVING_CONTAINERS+=("$REPLICA_CONTAINER")
+SERVING_CONTAINERS+=("$CLUSTER_CONTAINER")
+
+serving_container() {  # serving_container <node>: prints "<name> <image id>" of its vLLM container
+    local c id
+    for c in "${SERVING_CONTAINERS[@]}"; do
+        if id=$(run_on "$1" docker container inspect -f '{{.Image}}' "$c" 2>/dev/null); then
+            echo "$c $id"
+            return 0
+        fi
+    done
+    return 1
 }
 
 wait_healthy() {
     local deadline=$((SECONDS + TIMEOUT)) state
     log "waiting up to ${TIMEOUT}s for :$PORT to serve 'local'"
     while [ $SECONDS -lt $deadline ]; do
-        if curl -sf -m 5 "http://localhost:$PORT/v1/models" \
-            | python3 -c 'import json,sys; sys.exit(0 if "local" in {m["id"] for m in json.load(sys.stdin)["data"]} else 1)' \
-            2>/dev/null; then
+        if serves_local "http://localhost:$PORT"; then
             log "server is up after $((SECONDS - start))s"
             return 0
         fi
@@ -125,10 +188,65 @@ if [ "$OLD_SHA" = "$NEW_SHA" ] && ! $NEED_IMAGE && ! $GET_MODEL; then
     log "nothing to do"; exit 0
 fi
 
+# Before anything changes, record the image each node's vLLM container runs,
+# so :prev can point at it. :prev used to be copied from the $IMAGE tag on every
+# --image run; on 2026-12-12 a second run copied the unverified new image into
+# :prev, and the rollback restored the image that had just failed. A failure
+# here leaves the checkout and every image tag untouched.
+declare -A SERVING=()
+if $NEED_IMAGE; then
+    # A container that exists can still be one systemd is restarting on a bad
+    # image, so this host's image counts only while :8001 serves `local`.
+    serves_local "http://localhost:$PORT" \
+        || die "this host's :$PORT does not serve 'local', so its image is not known to be good; get $UNIT serving before updating"
+    read -r c id < <(serving_container -) \
+        || die "no ${SERVING_CONTAINERS[*]} container here although :$PORT serves; check what is serving"
+    SERVING[-]=$id
+    log "this host: $c runs $id"
+    for w in "${WORKERS[@]}"; do
+        if read -r c id < <(serving_container "$w"); then
+            # A replica serves its own :8001; a cluster worker has no API and
+            # rides on the head's check above.
+            if [ "$c" != "$CLUSTER_CONTAINER" ] && ! serves_local "http://$w:$PORT"; then
+                die "$w runs $c, but its :$PORT does not serve 'local', so its image is not known to be good; nothing was changed"
+            fi
+            log "$w: $c runs $id"
+            SERVING[$w]=$id
+        elif run_on "$w" docker image inspect -f '{{.Id}}' "${SERVING[-]}" > /dev/null 2>&1; then
+            log "$w runs no vLLM container; its :prev will be this host's serving image"
+            SERVING[$w]=${SERVING[-]}
+        else
+            die "$w runs no vLLM container and lacks this host's serving image ${SERVING[-]}; nothing was changed"
+        fi
+    done
+fi
+
 if ! $ASSUME_YES; then
     read -r -p "Apply and restart $UNIT? :$PORT goes down for the model load. [y/N] " ans
     [[ "$ans" == [yY]* ]] || { log "aborted"; exit 1; }
 fi
+
+ASIDE=""
+TAGGED_PREV=false
+revert() {
+    log "reverting to $(git rev-parse --short "$OLD_SHA")"
+    git reset --quiet --hard "$OLD_SHA"
+    if [ -n "$ASIDE" ] && [ -n "$(ls -A "$ASIDE")" ]; then
+        cp -a "$ASIDE/." "$REPO/"
+        log "restored the untracked files moved aside"
+    fi
+    if $TAGGED_PREV; then
+        on_all_nodes docker tag "$IMAGE:prev" "$IMAGE"
+    fi
+}
+
+rollback() {
+    revert
+    if restart_and_wait; then
+        die "update failed; rolled back and the previous version is serving"
+    fi
+    die "update failed and the rollback did not come up either; see: journalctl -u $UNIT"
+}
 
 # 2. Fast-forward. Untracked copies of files the new commit adds (recipes
 # restored by hand from the fork, say) would block it; when a copy matches the
@@ -148,63 +266,42 @@ if ! git merge --ff-only --quiet "$NEW_SHA"; then
 fi
 
 # 3. Image. The running containers keep the old image, so this runs while
-# the current model still serves.
-#
-# :prev comes from the image the serving container runs, not from the $IMAGE
-# tag. On 2026-12-12 a second --image run copied the unverified new image from
-# $IMAGE into :prev, so the rollback restored the image that had just failed.
-# A dated keep tag is left as well, and later runs never overwrite it.
-TAGGED_PREV=false
-KEEP=""
+# the current model still serves. Each node's serving image becomes its :prev,
+# plus a dated keep tag that later runs never overwrite. From here on, a
+# failure reverts the checkout so a rerun does not find "nothing to do".
+KEEPS=()
 if $NEED_IMAGE; then
-    SERVING_CONTAINER="${CONTAINER_NAME:-vllm_node}"
-    SERVING=$(docker inspect -f '{{.Image}}' "$SERVING_CONTAINER" 2>/dev/null) \
-        || die "no $SERVING_CONTAINER container here, so the serving image is unknown; start $UNIT first, or tag $IMAGE:prev by hand"
     TAGGED=$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || true)
-    if [ "$TAGGED" != "$SERVING" ]; then
-        log "WARNING: $IMAGE is ${TAGGED:-missing}, but $SERVING_CONTAINER runs $SERVING; :prev takes the serving image"
+    if [ "$TAGGED" != "${SERVING[-]}" ]; then
+        log "WARNING: $IMAGE here is ${TAGGED:-missing}, not the serving ${SERVING[-]}; :prev takes the serving image"
     fi
-    KEEP="$IMAGE:keep-$(date +%Y%m%d)-$(cut -c8-14 <<< "$SERVING")"
-    log "checking that every node has the serving image $SERVING"
-    on_all_nodes docker image inspect -f '{{.Id}}' "$SERVING" > /dev/null
-    log "tagging the serving image as $IMAGE:prev and $KEEP on all nodes"
-    on_all_nodes docker tag "$SERVING" "$IMAGE:prev"
-    on_all_nodes docker tag "$SERVING" "$KEEP"
+    KEEP_DATE=$(date +%Y%m%d)
+    for n in - "${WORKERS[@]}"; do
+        id=${SERVING[$n]}
+        keep="$IMAGE:keep-$KEEP_DATE-$(cut -c8-14 <<< "$id")"
+        log "$(node_name "$n"): tagging $id as $IMAGE:prev and $keep"
+        if ! { run_on "$n" docker tag "$id" "$IMAGE:prev" && run_on "$n" docker tag "$id" "$keep"; }; then
+            revert
+            die "tagging failed on $(node_name "$n"); reverted the checkout, and $IMAGE was not changed"
+        fi
+        [[ " ${KEEPS[*]} " == *" $keep "* ]] || KEEPS+=("$keep")
+    done
     TAGGED_PREV=true
-    # The default build, the same kind as the serving vllm-node image (torch
-    # 2.14.0). --exp-b12x without local-build flags pulls eugr's prebuilt B12X
-    # image instead (the 2026-11-02 build, torch 2.13.0), whose InstantTensor
-    # lacks _determine_buffer_size, so the recipe's --load-format instanttensor
-    # fails at startup.
-    log "building and copying $IMAGE"
-    ./build-and-copy.sh -t "$IMAGE" -c
+    log "building and copying $IMAGE: build-and-copy.sh ${BUILD_ARGS[*]}"
+    if ! ./build-and-copy.sh -t "$IMAGE" "${BUILD_ARGS[@]}" -c; then
+        revert
+        die "build or copy failed; reverted the checkout and $IMAGE to the serving images"
+    fi
 fi
 
 # 4. Model.
 if $GET_MODEL; then
     log "downloading $MODEL to all nodes"
-    ./hf-download.sh "$MODEL" -c
+    if ! ./hf-download.sh "$MODEL" -c; then
+        revert
+        die "model download failed; reverted, and the running server was not touched"
+    fi
 fi
-
-revert() {
-    log "reverting to $(git rev-parse --short "$OLD_SHA")"
-    git reset --quiet --hard "$OLD_SHA"
-    if [ -n "$(ls -A "$ASIDE")" ]; then
-        cp -a "$ASIDE/." "$REPO/"
-        log "restored the untracked files moved aside"
-    fi
-    if $TAGGED_PREV; then
-        on_all_nodes docker tag "$IMAGE:prev" "$IMAGE"
-    fi
-}
-
-rollback() {
-    revert
-    if restart_and_wait; then
-        die "update failed; rolled back and the previous version is serving"
-    fi
-    die "update failed and the rollback did not come up either; see: journalctl -u $UNIT"
-}
 
 # 5. Check the unit's command against the new recipe before taking the server down.
 log "dry run of the unit's command"
@@ -248,5 +345,5 @@ if [ -f local/update-cluster.sh ] && [ ! -L update-cluster.sh ]; then
     ln -sfn local/update-cluster.sh update-cluster.sh
     log "update-cluster.sh now links to local/update-cluster.sh"
 fi
-$TAGGED_PREV && log "old image kept as $IMAGE:prev and $KEEP on all nodes; remove them with: docker rmi $IMAGE:prev $KEEP (on each node)"
+$TAGGED_PREV && log "previous images kept as $IMAGE:prev and ${KEEPS[*]}; keep tags are never pruned, so remove old ones with docker rmi on each node"
 exit 0
