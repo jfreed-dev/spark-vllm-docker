@@ -5,8 +5,8 @@
 # upstream workflow merges eugr's changes in.
 #
 # Steps: fetch and show new commits, fast-forward main, rebuild and copy the
-# image when build inputs changed (tagging the old one :prev on every node
-# first), optionally re-download the model, dry-run the unit's command, restart
+# image when build inputs changed (tagging the serving image :prev, plus a
+# dated keep tag, on every node first), optionally re-download the model, dry-run the unit's command, restart
 # the unit, and wait for :8001 to answer with the `local` alias. If the new
 # version does not come up, it rolls back to the old commit and the :prev image,
 # restarts, and exits non-zero. After a successful update, every worker's
@@ -149,13 +149,35 @@ fi
 
 # 3. Image. The running containers keep the old image, so this runs while
 # the current model still serves.
+#
+# :prev comes from the image the serving container runs, not from the $IMAGE
+# tag. On 2026-12-12 a second --image run copied the unverified new image from
+# $IMAGE into :prev, so the rollback restored the image that had just failed.
+# A dated keep tag is left as well, and later runs never overwrite it.
 TAGGED_PREV=false
+KEEP=""
 if $NEED_IMAGE; then
-    log "tagging current $IMAGE as $IMAGE:prev on all nodes"
-    on_all_nodes docker tag "$IMAGE" "$IMAGE:prev"
+    SERVING_CONTAINER="${CONTAINER_NAME:-vllm_node}"
+    SERVING=$(docker inspect -f '{{.Image}}' "$SERVING_CONTAINER" 2>/dev/null) \
+        || die "no $SERVING_CONTAINER container here, so the serving image is unknown; start $UNIT first, or tag $IMAGE:prev by hand"
+    TAGGED=$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || true)
+    if [ "$TAGGED" != "$SERVING" ]; then
+        log "WARNING: $IMAGE is ${TAGGED:-missing}, but $SERVING_CONTAINER runs $SERVING; :prev takes the serving image"
+    fi
+    KEEP="$IMAGE:keep-$(date +%Y%m%d)-$(cut -c8-14 <<< "$SERVING")"
+    log "checking that every node has the serving image $SERVING"
+    on_all_nodes docker image inspect -f '{{.Id}}' "$SERVING" > /dev/null
+    log "tagging the serving image as $IMAGE:prev and $KEEP on all nodes"
+    on_all_nodes docker tag "$SERVING" "$IMAGE:prev"
+    on_all_nodes docker tag "$SERVING" "$KEEP"
     TAGGED_PREV=true
+    # The default build, the same kind as the serving vllm-node image (torch
+    # 2.14.0). --exp-b12x without local-build flags pulls eugr's prebuilt B12X
+    # image instead (the 2026-11-02 build, torch 2.13.0), whose InstantTensor
+    # lacks _determine_buffer_size, so the recipe's --load-format instanttensor
+    # fails at startup.
     log "building and copying $IMAGE"
-    ./build-and-copy.sh --exp-b12x -t "$IMAGE" -c
+    ./build-and-copy.sh -t "$IMAGE" -c
 fi
 
 # 4. Model.
@@ -226,5 +248,5 @@ if [ -f local/update-cluster.sh ] && [ ! -L update-cluster.sh ]; then
     ln -sfn local/update-cluster.sh update-cluster.sh
     log "update-cluster.sh now links to local/update-cluster.sh"
 fi
-$TAGGED_PREV && log "old image kept as $IMAGE:prev on all nodes; remove it with: docker rmi $IMAGE:prev (on each node)"
+$TAGGED_PREV && log "old image kept as $IMAGE:prev and $KEEP on all nodes; remove them with: docker rmi $IMAGE:prev $KEEP (on each node)"
 exit 0
