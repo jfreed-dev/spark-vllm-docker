@@ -68,7 +68,9 @@ IFS=, read -r -a NODES <<< "${CLUSTER_NODES:?CLUSTER_NODES missing from .env}"
 WORKERS=()
 for n in "${NODES[@]}"; do [ "$n" = "${LOCAL_IP:-}" ] || WORKERS+=("$n"); done
 
-SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
+# -n keeps ssh off the script's stdin, so a piped answer to the confirmation
+# prompt (echo y | ./update-cluster.sh) still reaches it.
+SSH_OPTS=(-n -o BatchMode=yes -o ConnectTimeout=10)
 node_name() { [ "$1" = - ] && echo "this host" || echo "$1"; }
 run_on() {  # run_on <node> cmd...: here when node is "-", otherwise over ssh
     local node="$1"; shift
@@ -86,29 +88,6 @@ serves_local() {  # serves_local <base url>: /v1/models lists the `local` alias
         | python3 -c 'import json,sys; sys.exit(0 if "local" in {m["id"] for m in json.load(sys.stdin)["data"]} else 1)' \
         2>/dev/null
 }
-
-# The image tag must be a bare repository name, since :prev and the keep tags
-# are appended to it. A profile that passes its own -t to the recipe serves a
-# different image from the recipe's `container`, which this script would not
-# rebuild.
-case "$IMAGE" in
-    ""|*:*|*/*) die "recipe $RECIPE's container '$IMAGE' is not a bare local image name; update this image by hand" ;;
-esac
-for a in "${RECIPE_ARGS[@]}"; do
-    case "$a" in -t|--tag|-t=*|--tag=*) die "the active profile overrides the image with $a; update this image by hand" ;; esac
-done
-
-# Build flags come from the recipe's build_args, as run-recipe.py passes them
-# (the vllm-node-b12x recipes set --exp-b12x). With no flags, build-and-copy.sh
-# pulls eugr's prebuilt image instead of building, so a recipe without
-# build_args gets --use-wheels: a local runner build from the published vLLM
-# wheels. The serving vllm-node image, 7f570da (2026-12-01), has no registry
-# digest and carries a vLLM wheel stamped 2026-11-30, which fits that path.
-BUILD_ARGS_TXT=$(python3 -c 'import sys, yaml; print("\n".join(yaml.safe_load(open(sys.argv[1])).get("build_args") or []))' "$REPO/recipes/$RECIPE.yaml") \
-    || die "could not read build_args from recipes/$RECIPE.yaml"
-BUILD_ARGS=()
-[ -z "$BUILD_ARGS_TXT" ] || mapfile -t BUILD_ARGS <<< "$BUILD_ARGS_TXT"
-[ ${#BUILD_ARGS[@]} -gt 0 ] || BUILD_ARGS=(--use-wheels)
 
 # vLLM containers a node may run: the split replica's name from the lab's
 # replica profile, then the cluster name (head and tp2 worker).
@@ -194,7 +173,32 @@ fi
 # :prev, and the rollback restored the image that had just failed. A failure
 # here leaves the checkout and every image tag untouched.
 declare -A SERVING=()
+BUILD_ARGS=()
 if $NEED_IMAGE; then
+    # The image tag must be a bare repository name, since :prev and the keep
+    # tags are appended to it. A profile that passes its own -t to the recipe
+    # serves a different image from the recipe's `container`, which this script
+    # would not rebuild. Checked only here, so --check and recipe-only updates
+    # still work under those profiles.
+    case "$IMAGE" in
+        ""|*:*|*/*) die "recipe $RECIPE's container '$IMAGE' is not a bare local image name; update this image by hand" ;;
+    esac
+    for a in "${RECIPE_ARGS[@]}"; do
+        case "$a" in -t|--tag|-t=*|--tag=*) die "the active profile overrides the image with $a; update this image by hand" ;; esac
+    done
+
+    # Build flags come from the recipe's build_args, as run-recipe.py passes
+    # them (the vllm-node-b12x recipes set --exp-b12x). With no flags,
+    # build-and-copy.sh pulls eugr's prebuilt image instead of building, so a
+    # recipe without build_args gets --use-wheels: a local runner build from
+    # the published vLLM wheels. The serving vllm-node image, 7f570da
+    # (2026-12-01), was built that way: its /workspace/build-metadata.yaml
+    # records default settings, and the prebuilt-pull path never writes it.
+    BUILD_ARGS_TXT=$(python3 -c 'import sys, yaml; print("\n".join(yaml.safe_load(open(sys.argv[1])).get("build_args") or []))' "$REPO/recipes/$RECIPE.yaml") \
+        || die "could not read build_args from recipes/$RECIPE.yaml"
+    [ -z "$BUILD_ARGS_TXT" ] || mapfile -t BUILD_ARGS <<< "$BUILD_ARGS_TXT"
+    [ ${#BUILD_ARGS[@]} -gt 0 ] || BUILD_ARGS=(--use-wheels)
+
     # A container that exists can still be one systemd is restarting on a bad
     # image, so this host's image counts only while :8001 serves `local`.
     serves_local "http://localhost:$PORT" \
@@ -333,7 +337,7 @@ log "updated to $(git rev-parse --short HEAD)"
 # (aria-spark2 runs the replica from its own), so move them to the same commit.
 # A worker whose checkout has local changes is reported and left alone.
 for w in "${WORKERS[@]}"; do
-    if ssh "$w" "cd $(printf '%q' "$REPO") && git fetch --quiet origin && git reset --quiet --keep $NEW_SHA"; then
+    if ssh "${SSH_OPTS[@]}" "$w" "cd $(printf '%q' "$REPO") && git fetch --quiet origin && git reset --quiet --keep $NEW_SHA"; then
         log "$w checkout moved to $(git rev-parse --short "$NEW_SHA")"
     else
         log "WARNING: could not move the $w checkout to $(git rev-parse --short "$NEW_SHA"); update it by hand"
