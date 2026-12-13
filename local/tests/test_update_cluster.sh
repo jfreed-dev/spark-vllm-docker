@@ -15,7 +15,8 @@ set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT_SRC="$HERE/../update-cluster.sh"
 PINS_SRC="$HERE/../image-pins.txt"
-ROOT="$(mktemp -d)"
+ROOT="$(mktemp -d)" || exit 1
+[ -n "$ROOT" ] && [ -d "$ROOT" ] || exit 1
 trap 'rm -rf "$ROOT"' EXIT
 
 PASS=0 FAIL=0
@@ -31,7 +32,7 @@ count() { grep -cE -e "$1" "$2" || true; }
 
 # Image ids: 64 hex characters after "sha256:".
 mkid() { printf 'sha256:%s%s' "$1" "$(printf '%*s' $((64 - ${#1})) '' | tr ' ' 0)"; }
-OLD=$(mkid aaaa111) NEW=$(mkid bbbb222) OTHER=$(mkid cccc333)
+OLD=$(mkid aaaa111) NEW=$(mkid bbbb222) OTHER=$(mkid cccc333) PREV=$(mkid dddd444)
 HEAD_NODE=head WORKER=10.0.0.2
 
 # ---------------------------------------------------------------- fakes
@@ -40,7 +41,7 @@ make_fakes() {  # make_fakes <bindir> <safedir>
     mkdir -p "$bin" "$safe"
     for t in bash git python3 sed awk sort uniq cut grep date mkdir mv cp ls rm rmdir cat cmp \
              mktemp dirname basename xargs tr head tail printf env readlink ln touch chmod wc \
-             tee id true false test expr; do
+             tee id true false test expr timeout; do
         ln -sf "$(command -v "$t")" "$safe/$t" 2>/dev/null || true
     done
 
@@ -67,8 +68,21 @@ case "$1 $2" in
         done
         exit 0 ;;
     "image inspect")
-        id=$(ref_id "$5") || exit 1
-        echo "$id"; exit 0 ;;
+        if [ "$3" = -f ]; then
+            ref="$5"
+            case "$4" in
+                *Created*)
+                    ref_id "$ref" > /dev/null || exit 1
+                    t="${ref#*:}"
+                    if [ -f "$S/created-$t" ]; then cat "$S/created-$t"
+                    else d="${t#keep-}"; d="${d%%-*}"; echo "${d:0:4}-${d:4:2}-${d:6:2}T00:00:00Z"; fi
+                    exit 0 ;;
+            esac
+            id=$(ref_id "$ref") || exit 1
+            echo "$id"; exit 0
+        fi
+        id=$(ref_id "$3") || exit 1
+        printf '[{"Id":"%s"}]\n' "$id"; exit 0 ;;
     "container inspect")
         c="$S/containers/$5"
         [ -f "$c" ] || exit 1
@@ -87,9 +101,10 @@ case "$1" in
         [ -f "$S/tags/$ref" ] || exit 1
         rm -f "$S/tags/$ref"; exit 0 ;;
     ps)
+        [ -z "${FAKE_PS_FAIL:-}" ] || exit 1
         for f in "$S/containers/"*; do [ -e "$f" ] && basename "$f"; done; exit 0 ;;
     inspect)
-        shift 2
+        shift 3
         for n in "$@"; do read -r _ id < "$S/containers/$n"; echo "$id"; done; exit 0 ;;
     run)
         echo "${FAKE_PIN_VERSION:-0.2.3}"; exit 0 ;;
@@ -133,7 +148,7 @@ case "$1" in
         prop="$3"; unit="${@: -1}"
         case "$prop" in
             ActiveEnterTimestampMonotonic) cat "$S/ts-$unit" 2>/dev/null || echo 100 ;;
-            ActiveState) echo active ;;
+            ActiveState) cat "$S/activestate" 2>/dev/null || echo active ;;
             SubState) echo running ;;
         esac
         exit 0 ;;
@@ -146,6 +161,9 @@ case "$1" in
             aria-vllm-replica) c=vllm_replica ;;
             *) exit 0 ;;
         esac
+        if [ -n "${FAKE_REPLICA_BREAKS:-}" ] && [ "$c" = vllm_replica ]; then
+            touch "$FAKE_STATE/down-$node"; echo failed > "$S/activestate"; exit 0
+        fi
         if [ -z "${FAKE_REPLICA_IGNORE_NEW:-}" ] || [ "$c" = vllm_node ]; then
             echo "true $(cat "$S/tags/vllm-node:latest")" > "$S/containers/$c"
         fi
@@ -179,7 +197,8 @@ FAKEBIN="$ROOT/fakebin" SAFEBIN="$ROOT/safebin"
 make_fakes "$FAKEBIN" "$SAFEBIN"
 
 new_env() {  # new_env <name>: fresh repo, lab and fake state in $T
-    T="$ROOT/$1"; rm -rf "$T"; mkdir -p "$T"
+    [ -n "$ROOT" ] && [ -d "$ROOT" ] || { echo "new_env: ROOT is not set" >&2; exit 1; }
+    T="$ROOT/$1"; rm -rf "${T:?}"; mkdir -p "$T"
     export_state="$T/state"; mkdir -p "$export_state"
     git init -q --bare -b main "$T/origin.git"
     git clone -q "$T/origin.git" "$T/work" 2> /dev/null
@@ -187,7 +206,8 @@ new_env() {  # new_env <name>: fresh repo, lab and fake state in $T
         cd "$T/work" || exit 1
         git config user.email t@example.invalid; git config user.name test
         git checkout -q -b main
-        mkdir -p local recipes mods docs tests
+        mkdir -p local recipes mods docs tests docker
+        printf 'import hashlib, sys\nprint(hashlib.sha256(sys.stdin.read().encode()).hexdigest())\n' > docker/image_identity.py
         cp "$SCRIPT_SRC" local/update-cluster.sh
         cp "$PINS_SRC" local/image-pins.txt
         printf 'container: vllm-node\nbuild_args:\n  - --exp-b12x\n' > recipes/test.yaml
@@ -227,7 +247,7 @@ BC
     for n in head "$WORKER"; do
         mkdir -p "$export_state/$n/tags" "$export_state/$n/containers"
         echo "$OLD" > "$export_state/$n/tags/vllm-node:latest"
-        echo "$OLD" > "$export_state/$n/tags/vllm-node:prev"
+        echo "$PREV" > "$export_state/$n/tags/vllm-node:prev"
     done
     echo "true $OLD" > "$export_state/head/containers/vllm_node"
     echo "true $OLD" > "$export_state/$WORKER/containers/vllm_replica"
@@ -255,8 +275,9 @@ run_uc() {  # run_uc <args...>: run the script under env -i; sets RC, output in 
         FAKE_STATE="$export_state" FAKE_NEW_ID="$NEW" SPARK_MODEL_LAB="$T/lab" \
         FAKE_PIN_VERSION="${FAKE_PIN_VERSION:-0.2.3}" FAKE_REPLICA_IGNORE_NEW="${FAKE_REPLICA_IGNORE_NEW:-}" \
         FAKE_RMI_FAIL="${FAKE_RMI_FAIL:-}" FAKE_BUILD_FAIL="${FAKE_BUILD_FAIL:-}" \
-        FAKE_RESTART_FAIL="${FAKE_RESTART_FAIL:-}" \
-        bash "$T/work/local/update-cluster.sh" "$@" > "$T/out" 2>&1 || RC=$?
+        FAKE_RESTART_FAIL="${FAKE_RESTART_FAIL:-}" FAKE_PS_FAIL="${FAKE_PS_FAIL:-}" \
+        FAKE_REPLICA_BREAKS="${FAKE_REPLICA_BREAKS:-}" FAKE_CHECKOUT_FAIL="${FAKE_CHECKOUT_FAIL:-}" \
+        bash "$T/work/local/update-cluster.sh" "$@" < /dev/null > "$T/out" 2>&1 || RC=$?
     CALLS="$export_state/calls.log"
 }
 
@@ -265,7 +286,7 @@ seed_keeps() {  # seven keep tags per node, ids chosen to exercise each protecti
     local n
     for n in head "$WORKER"; do
         tag_set "$n" keep-20261201-1111111 "$(mkid dead001)"
-        tag_set "$n" keep-20261202-2222222 "$OLD"                 # same image as :prev
+        tag_set "$n" keep-20261202-2222222 "$PREV"                # same image as :prev
         tag_set "$n" keep-20261203-3333333 "$(mkid dead003)"      # used by an exited container
         tag_set "$n" keep-20261204-4444444 "$(mkid dead004)"      # the serving image
         tag_set "$n" keep-20261205-5555555 "$(mkid dead005)"
@@ -408,9 +429,155 @@ case_runtime_change_restarts() {
     check "a recipes/ change restarts" has 'systemctl\[head\] restart aria-vllm-recipe' "$CALLS"
 }
 
+case_prune_orders_same_day_tags_by_created() {
+    new_env prune-created
+    local n=head
+    tag_set $n keep-20261210-fffffff "$(mkid dead101)"
+    tag_set $n keep-20261210-0000001 "$(mkid dead102)"
+    tag_set $n keep-20261209-aaaaaaa "$(mkid dead103)"
+    echo 2026-12-10T08:00:00Z > "$export_state/$n/created-keep-20261210-fffffff"
+    echo 2026-12-10T20:00:00Z > "$export_state/$n/created-keep-20261210-0000001"
+    run_uc --prune-only --keep 1 --yes
+    check "newest by Created kept although its id sorts lower" test -e "$export_state/$n/tags/vllm-node:keep-20261210-0000001"
+    check "older same-day tag removed" test ! -e "$export_state/$n/tags/vllm-node:keep-20261210-fffffff"
+    check "older day removed" test ! -e "$export_state/$n/tags/vllm-node:keep-20261209-aaaaaaa"
+}
+
+case_prune_skips_node_when_container_list_fails() {
+    new_env prune-ps; seed_keeps
+    FAKE_PS_FAIL=1 run_uc --prune-only --keep 3 --yes
+    check "exit 0" test "$RC" -eq 0
+    check "warns" has 'WARNING: could not list the containers' "$T/out"
+    check "nothing removed" test "$(count ' rmi ' "$CALLS")" -eq 0
+}
+
+case_checkout_move_failure_blocks_replica_restart() {
+    new_env checkout-fail
+    push_commit Dockerfile "new image inputs"
+    FAKE_CHECKOUT_FAIL=1 run_uc --yes --restart-replica
+    check "exit 0" test "$RC" -eq 0
+    check "warns about the checkout" has 'could not move the 10.0.0.2 checkout' "$T/out"
+    check "replica left alone" has 'checkout did not move to the new commit; --restart-replica leaves it alone' "$T/out"
+    check "replica not restarted" hasnt 'restart aria-vllm-replica' "$CALLS"
+}
+
+case_head_restart_failure_rolls_back() {
+    new_env head-fail
+    local before; before=$(git -C "$T/work" rev-parse HEAD)
+    push_commit Dockerfile "new image inputs"
+    FAKE_RESTART_FAIL=aria-vllm-recipe run_uc --yes
+    check "exit 1" test "$RC" -eq 1
+    check "reverted" has 'reverting to' "$T/out"
+    check "checkout back" test "$(git -C "$T/work" rev-parse HEAD)" = "$before"
+    check ":prev pointed back at the serving image" test "$(cat "$export_state/head/tags/vllm-node:prev")" = "$OLD"
+    check "latest pointed back" test "$(cat "$export_state/head/tags/vllm-node:latest")" = "$OLD"
+    check "head restart retried by the rollback" test "$(count 'systemctl\[head\] restart aria-vllm-recipe' "$CALLS")" -eq 2
+    check "says rollback failed" has 'rollback did not come up' "$T/out"
+    check "worker checkout not moved" hasnt 'ssh 10.0.0.2 cd ' "$CALLS"
+    check "silence ended" has 'lab silence end' "$CALLS"
+}
+
+case_recipe_changes() {
+    new_env recipe-args
+    printf 'container: vllm-node\nbuild_args:\n  - --use-wheels\n' > "$T/new-recipe.yaml"
+    push_commit recipes/test.yaml "$(cat "$T/new-recipe.yaml")"
+    run_uc --yes
+    check "exit 0" test "$RC" -eq 0
+    check "notes the build_args change" has 'change recipe test.s build_args' "$T/out"
+    check "rebuilds with the new flags" has 'build-and-copy -t vllm-node:latest --use-wheels$' "$CALLS"
+
+    new_env recipe-container
+    local before; before=$(git -C "$T/work" rev-parse HEAD)
+    push_commit recipes/test.yaml "container: other-image"
+    run_uc --yes
+    check "container change stops the run" test "$RC" -ne 0
+    check "says so" has "change recipe test's container" "$T/out"
+    check "nothing built or restarted" hasnt 'build-and-copy|restart ' "$CALLS"
+    check "checkout untouched" test "$(git -C "$T/work" rev-parse HEAD)" = "$before"
+}
+
+case_restart_replica_without_rebuild_rolls_back() {
+    new_env restart-norebuild
+    tag_set "$WORKER" latest "$OTHER"   # tag ahead of the container, as after a copy
+    push_commit mods/m.py "runtime change"
+    FAKE_REPLICA_IGNORE_NEW=1 run_uc --yes --restart-replica
+    check "exit 3" test "$RC" -eq 3
+    check "worker tag put back to what the replica ran" test "$(cat "$export_state/$WORKER/tags/vllm-node:latest")" = "$OLD"
+    check "restarted twice" test "$(count 'systemctl\[10.0.0.2\] restart aria-vllm-replica' "$CALLS")" -eq 2
+    check "says the replica is on the old image" has 'replica on 10.0.0.2 is on the old image' "$T/out"
+}
+
+case_replica_that_fails_to_start() {
+    new_env replica-broken
+    push_commit Dockerfile "new image inputs"
+    FAKE_REPLICA_BREAKS=1 run_uc --yes --restart-replica
+    check "exit 3" test "$RC" -eq 3
+    check "wait gives up on the failed unit" has 'is failed/.*the replica exited during startup' "$T/out"
+    check "second restart warns it is not serving" has 'not serving after the second restart' "$T/out"
+}
+
+case_replica_lagging_the_head_warns() {
+    new_env replica-lag
+    tag_set "$WORKER" latest "$OTHER"
+    echo "true $OTHER" > "$export_state/$WORKER/containers/vllm_replica"
+    push_commit mods/m.py "runtime change"
+    run_uc --yes
+    check "exit 0" test "$RC" -eq 0
+    check "warns that the worker image differs from the head's" has "WARNING: 10.0.0.2's vllm-node .* differs from this host's" "$T/out"
+}
+
+case_silence_covers_replica_restart() {
+    new_env silence
+    push_commit Dockerfile "new image inputs"
+    run_uc --yes --restart-replica --timeout 600
+    check "exit 0" test "$RC" -eq 0
+    check "2x timeout for head, 2x for the replica, 10 spare" has 'silence begin .*--minutes 50' "$CALLS"
+}
+
+case_single_node_skips_copy() {
+    new_env single
+    printf 'CLUSTER_NODES="10.0.0.1"\nLOCAL_IP=10.0.0.1\n' > "$T/work/.env"
+    push_commit Dockerfile "new image inputs"
+    run_uc --yes
+    check "exit 0" test "$RC" -eq 0
+    check "built" has 'build-and-copy -t vllm-node:latest --exp-b12x$' "$CALLS"
+    check "no copy run" hasnt ' --no-build ' "$CALLS"
+    check "head restarted" has 'restart aria-vllm-recipe' "$CALLS"
+}
+
+case_malformed_pin_fails_the_gate() {
+    new_env badpin
+    push_commit local/image-pins.txt "instanttensor 0.2.3"
+    push_commit Dockerfile "new image inputs"
+    run_uc --yes
+    check "exit non-zero" test "$RC" -ne 0
+    check "names the malformed line" has "malformed line 'instanttensor0.2.3'" "$T/out"
+    check "nothing copied" hasnt ' --no-build ' "$CALLS"
+    check "no restart" hasnt 'restart ' "$CALLS"
+}
+
+case_skip_restart_confirmation_and_check() {
+    new_env skip-confirm
+    local before; before=$(git -C "$T/work" rev-parse HEAD)
+    push_commit tests/foo.sh "t"
+    run_uc --check --restart-replica
+    check "--check says no restart needed" has 'no restart needed' "$T/out"
+    check "--check warns the flag is ignored" has 'restart-replica is ignored' "$T/out"
+    check "--check moves nothing" test "$(git -C "$T/work" rev-parse HEAD)" = "$before"
+    run_uc
+    check "no --yes and no answer aborts" test "$RC" -eq 1
+    check "checkout not moved" test "$(git -C "$T/work" rev-parse HEAD)" = "$before"
+    check "no ssh checkout move" hasnt 'ssh 10.0.0.2 cd ' "$CALLS"
+}
+
 CASES=(prune_retains_and_skips_protected prune_only_check_removes_nothing replica_report
        restart_replica_success restart_replica_failure_rolls_back pin_mismatch_reverts_before_copy
-       local_only_change_skips_restart runtime_change_restarts)
+       local_only_change_skips_restart runtime_change_restarts
+       prune_orders_same_day_tags_by_created prune_skips_node_when_container_list_fails
+       checkout_move_failure_blocks_replica_restart head_restart_failure_rolls_back recipe_changes
+       restart_replica_without_rebuild_rolls_back replica_that_fails_to_start
+       replica_lagging_the_head_warns silence_covers_replica_restart single_node_skips_copy
+       malformed_pin_fails_the_gate skip_restart_confirmation_and_check)
 [ $# -eq 0 ] || CASES=("$@")
 for c in "${CASES[@]}"; do
     echo "== $c"
