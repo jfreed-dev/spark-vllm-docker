@@ -14,8 +14,10 @@
 # served before the run; if the new version does not come up,
 # it also restarts on them and exits non-zero. After a successful update,
 # every worker's checkout is moved to the same commit. In split mode a worker's
-# replica is not restarted, but from the copy on, its $IMAGE tag is the new
-# image, so a restart there picks it up. A successful run then prunes each
+# replica is not restarted unless --restart-replica is given, but from the copy
+# on, its $IMAGE tag is the new image, so a restart there picks it up. The run
+# ends by comparing each worker's serving image with its $IMAGE tag and
+# warning about a replica that still runs the old one. A successful run then prunes each
 # node's old keep tags, retaining the newest --keep of them (default 3) and
 # never one that a tag, a container or the serving image still uses.
 #
@@ -23,13 +25,17 @@
 # untracked symlink to it (ignored through .git/info/exclude).
 #
 # Usage: ./update-cluster.sh [--yes] [--check] [--image] [--model] [--timeout SEC]
-#                            [--keep N] [--prune-only]
+#                            [--keep N] [--prune-only] [--restart-replica]
 #   --check     show pending upstream changes and exit
 #   --yes       skip the confirmation prompt
 #   --image     rebuild and copy the image even if no build inputs changed
 #   --model     re-download the model to every node (hf-download.sh -c)
 #   --timeout   seconds to wait for the server after a restart (default 1800)
 #   --keep      keep tags to retain per node when pruning (default 3; 0 disables)
+#   --restart-replica  after the head is confirmed, restart each worker's replica
+#               unit (REPLICA_UNIT, default aria-vllm-replica) over ssh and check
+#               it serves the new image; if it does not, put the old image back,
+#               restart it once more and exit 3
 #   --prune-only  prune keep tags on every node and exit, before any git fetch;
 #               with --check, list what would be removed and remove nothing
 
@@ -65,7 +71,8 @@ PORT=8001
 IMAGE_PATHS_RE='^(docker/|Dockerfile|build-and-copy\.sh|wheels/|fastsafetensors.*\.patch)'
 
 ASSUME_YES=false CHECK_ONLY=false FORCE_IMAGE=false GET_MODEL=false TIMEOUT=1800
-KEEP=3 PRUNE_ONLY=false
+KEEP=3 PRUNE_ONLY=false RESTART_REPLICA=false
+REPLICA_UNIT="${REPLICA_UNIT:-aria-vllm-replica}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --yes|-y)  ASSUME_YES=true ;;
@@ -75,7 +82,8 @@ while [ $# -gt 0 ]; do
         --timeout) TIMEOUT="${2:?--timeout needs seconds}"; shift ;;
         --keep)    KEEP="${2:?--keep needs a count}"; shift ;;
         --prune-only) PRUNE_ONLY=true ;;
-        -h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --restart-replica) RESTART_REPLICA=true ;;
+        -h|--help) sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -195,6 +203,86 @@ restart_and_wait() {  # restart_and_wait [expected image id]
         fi
         log "$c runs the expected image $id"
     fi
+}
+
+wait_replica() {  # wait_replica <worker>: its :$PORT serves 'local' within $TIMEOUT
+    local w="$1" deadline=$((SECONDS + TIMEOUT)) state sub
+    while [ $SECONDS -lt $deadline ]; do
+        if serves_local "http://$w:$PORT"; then return 0; fi
+        state=$(run_on "$w" systemctl show -p ActiveState --value "$REPLICA_UNIT" 2>/dev/null) || state=""
+        sub=$(run_on "$w" systemctl show -p SubState --value "$REPLICA_UNIT" 2>/dev/null) || sub=""
+        if [ "$state" = failed ] || [ "$sub" = auto-restart ]; then
+            log "$REPLICA_UNIT on $w is $state/$sub; the replica exited during startup"
+            return 1
+        fi
+        sleep 10
+    done
+    log "timed out waiting for $w:$PORT"
+    return 1
+}
+
+restart_replica() {  # restart_replica <worker> <expected image id>
+    local w="$1" want="$2" before after out c id
+    before=$(run_on "$w" systemctl show -p ActiveEnterTimestampMonotonic --value "$REPLICA_UNIT") || before=""
+    log "restarting $REPLICA_UNIT on $w"
+    run_on "$w" sudo -n systemctl restart "$REPLICA_UNIT" \
+        || { log "systemctl restart $REPLICA_UNIT on $w failed"; return 1; }
+    wait_replica "$w" || return 1
+    after=$(run_on "$w" systemctl show -p ActiveEnterTimestampMonotonic --value "$REPLICA_UNIT") || after=""
+    if [ -z "$after" ] || [ "$after" = "$before" ]; then
+        log "$REPLICA_UNIT on $w did not restart (ActiveEnterTimestamp '$before' -> '$after'); the old server is still answering"
+        return 1
+    fi
+    out=$(serving_container "$w") || { log "no ${SERVING_CONTAINERS[*]} container on $w after the restart"; return 1; }
+    read -r c id <<< "$out"
+    if [ "$id" != "$want" ]; then
+        log "$c on $w runs $id, not the expected $want"
+        return 1
+    fi
+    log "$w: $c runs the expected image $id"
+}
+
+# Compare each worker's serving image with its own $IMAGE tag (the copy put the
+# new image there). With --restart-replica, restart a replica that lags, once
+# the head has been confirmed and that worker's checkout has moved.
+check_replicas() {
+    local w out rc c sid want
+    for w in "${WORKERS[@]}"; do
+        rc=0; out=$(serving_container "$w") || rc=$?
+        if [ "$rc" -eq 2 ]; then log "WARNING: cannot reach $w; its serving image was not checked"; continue; fi
+        if [ "$rc" -ne 0 ]; then log "$w runs no vLLM container; nothing to compare"; continue; fi
+        read -r c sid <<< "$out"
+        want=$(run_on "$w" docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null) || want=""
+        if [ -z "$want" ]; then log "WARNING: no $IMAGE image on $w; its serving image was not checked"; continue; fi
+        if [ "$sid" = "$want" ]; then
+            log "$w: $c runs the current $IMAGE ($sid)"
+            continue
+        fi
+        log "WARNING: $w: $c runs $sid, but $IMAGE there is $want; restart it with: ssh $w sudo systemctl restart $REPLICA_UNIT"
+        $RESTART_REPLICA || continue
+        if [ -z "$REPLICA_CONTAINER" ] || [ "$c" != "$REPLICA_CONTAINER" ]; then
+            log "WARNING: $w serves from $c, not the replica container '${REPLICA_CONTAINER:-none}'; --restart-replica leaves it alone"
+            continue
+        fi
+        if [ "${MOVED[$w]:-}" != true ]; then
+            log "WARNING: the $w checkout did not move to the new commit; --restart-replica leaves it alone"
+            continue
+        fi
+        if restart_replica "$w" "$want"; then continue; fi
+        if [ -n "${SERVING[$w]:-}" ]; then
+            log "the replica on $w did not come up on the new image; putting ${SERVING[$w]} back as $IMAGE and restarting it"
+            run_on "$w" docker tag "${SERVING[$w]}" "$IMAGE" || log "WARNING: could not retag $IMAGE on $w"
+            run_on "$w" sudo -n systemctl restart "$REPLICA_UNIT" || log "WARNING: second restart of $REPLICA_UNIT on $w failed"
+            if wait_replica "$w"; then log "$w serves again on the old image"; else log "WARNING: $w is not serving after the second restart; see: ssh $w journalctl -u $REPLICA_UNIT"; fi
+            printf '\n[update-cluster] ERROR: the head is updated to %s, but the replica on %s is on the old image (%s); the new image failed there\n' \
+                "$(git rev-parse --short "$NEW_SHA")" "$w" "${SERVING[$w]}" >&2
+            exit 3
+        fi
+        log "WARNING: no pre-run image was recorded for $w, so $IMAGE there was not put back"
+        printf '\n[update-cluster] ERROR: the head is updated, but the replica on %s failed to restart on the new image; see: ssh %s journalctl -u %s\n' \
+            "$w" "$w" "$REPLICA_UNIT" >&2
+        exit 3
+    done
 }
 
 # Keep tags (docker tag <id> $IMAGE:keep-YYYYMMDD-<id7>) accumulate, one per
@@ -484,6 +572,8 @@ fi
 # 6. Restart and confirm, with Helios' lane and restart alerts silenced for the
 # planned outage (lab silence; ended on exit, including after a rollback).
 SILENCE=""
+REPLICA_MINUTES=0
+$RESTART_REPLICA && REPLICA_MINUTES=$(( TIMEOUT / 60 ))
 end_silence() {
     [ -n "$SILENCE" ] || return 0
     # shellcheck disable=SC2086
@@ -492,7 +582,7 @@ end_silence() {
 }
 if [ -x "$LAB/lab" ]; then
     SILENCE=$("$LAB/lab" silence begin --what "update-cluster.sh to $(git rev-parse --short HEAD)" \
-        --minutes $(( 2 * TIMEOUT / 60 + 10 ))) || true
+        --minutes $(( 2 * TIMEOUT / 60 + 10 + REPLICA_MINUTES ))) || true
     trap end_silence EXIT
 fi
 log "restarting $UNIT"
@@ -503,15 +593,19 @@ log "updated to $(git rev-parse --short HEAD)"
 # 7. Workers' checkouts. Their containers read recipes and scripts from them
 # (aria-spark2 runs the replica from its own), so move them to the same commit.
 # A worker whose checkout has local changes is reported and left alone.
+declare -A MOVED=()
 for w in "${WORKERS[@]}"; do
     # update-index --refresh first: a stale stat entry made reset --keep
     # refuse with "not uptodate" on aria-spark2 on 2026-12-12.
     if ssh "${SSH_OPTS[@]}" "$w" "cd $(printf '%q' "$REPO") && git fetch --quiet origin && { git update-index -q --refresh || true; } && git reset --quiet --keep $NEW_SHA"; then
         log "$w checkout moved to $(git rev-parse --short "$NEW_SHA")"
+        MOVED[$w]=true
     else
         log "WARNING: could not move the $w checkout to $(git rev-parse --short "$NEW_SHA"); update it by hand"
     fi
 done
+
+check_replicas
 
 # Once main carries local/update-cluster.sh, the root copy becomes a symlink to it.
 if [ -f local/update-cluster.sh ] && [ ! -L update-cluster.sh ]; then
