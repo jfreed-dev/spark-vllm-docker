@@ -192,7 +192,9 @@ git diff --quiet && git diff --cached --quiet || die "tracked files have local c
 git fetch --quiet origin
 OLD_SHA=$(git rev-parse HEAD)
 NEW_SHA=$(git rev-parse origin/main)
-CHANGED=$(git diff --name-only "$OLD_SHA" "$NEW_SHA")
+# --no-renames: with rename detection, a renamed recipe would list only its
+# new path, and the recipe check below would miss the old one.
+CHANGED=$(git diff --name-only --no-renames "$OLD_SHA" "$NEW_SHA")
 
 if [ "$OLD_SHA" = "$NEW_SHA" ]; then
     log "main is up to date with origin/main ($(git rev-parse --short HEAD))"
@@ -208,25 +210,27 @@ grep -qE "$IMAGE_PATHS_RE" <<< "$CHANGED" && NEED_IMAGE=true
 
 # The new commits may change the active recipe. A new container name would
 # leave the snapshot, :prev and the restart on different images, so stop
-# before changing anything. New build_args mean a rebuild with them.
+# before changing anything. New build_args, including none at all, mean a
+# rebuild with them: the checkout still holds the old recipe until the
+# fast-forward, so the new flags are kept here.
+BUILD_ARGS_CHANGED=false
 NEW_BUILD_ARGS_TXT=""
 if [ "$OLD_SHA" != "$NEW_SHA" ] && grep -qxF "recipes/$RECIPE.yaml" <<< "$CHANGED"; then
     git cat-file -e "$NEW_SHA:recipes/$RECIPE.yaml" 2>/dev/null \
         || die "the new commits remove recipes/$RECIPE.yaml, which the active profile uses; nothing was changed"
-    read -r NEW_IMAGE NEW_BUILD_ARGS_TXT < <(git show "$NEW_SHA:recipes/$RECIPE.yaml" | python3 -c '
-import sys, yaml
-r = yaml.safe_load(sys.stdin)
-print(r.get("container", ""), " ".join(r.get("build_args") or []))') \
+    NEW_IMAGE=$(git show "$NEW_SHA:recipes/$RECIPE.yaml" | python3 -c 'import sys, yaml; print(yaml.safe_load(sys.stdin).get("container", ""))') \
         || die "could not read the new recipes/$RECIPE.yaml; nothing was changed"
     if [ "$NEW_IMAGE" != "$IMAGE" ]; then
-        die "the new commits change recipe $RECIPE's container from '$IMAGE' to '$NEW_IMAGE'; update this image by hand"
+        die "the new commits change recipe $RECIPE's container from '$IMAGE' to '${NEW_IMAGE:-none}'; update this image by hand"
     fi
-    OLD_BUILD_ARGS_TXT=$(recipe_build_args | tr '\n' ' ' | sed 's/ $//') || OLD_BUILD_ARGS_TXT=""
+    # Both sides one item per line, as recipe_build_args prints them.
+    NEW_BUILD_ARGS_TXT=$(git show "$NEW_SHA:recipes/$RECIPE.yaml" | python3 -c 'import sys, yaml; print("\n".join(yaml.safe_load(sys.stdin).get("build_args") or []))') \
+        || die "could not read build_args from the new recipes/$RECIPE.yaml; nothing was changed"
+    OLD_BUILD_ARGS_TXT=$(recipe_build_args) || die "could not read build_args from recipes/$RECIPE.yaml"
     if [ "$NEW_BUILD_ARGS_TXT" != "$OLD_BUILD_ARGS_TXT" ]; then
-        log "the new commits change recipe $RECIPE's build_args from '$OLD_BUILD_ARGS_TXT' to '$NEW_BUILD_ARGS_TXT'; rebuilding with them"
+        log "the new commits change recipe $RECIPE's build_args from '${OLD_BUILD_ARGS_TXT//$'\n'/ }' to '${NEW_BUILD_ARGS_TXT//$'\n'/ }'; rebuilding with them"
+        BUILD_ARGS_CHANGED=true
         NEED_IMAGE=true
-    else
-        NEW_BUILD_ARGS_TXT=""
     fi
 fi
 log "image rebuild: $NEED_IMAGE   model re-download: $GET_MODEL"
@@ -256,13 +260,13 @@ if $NEED_IMAGE; then
         case "$a" in -t|--tag|-t=*|--tag=*) die "the active profile overrides the image with $a; update this image by hand" ;; esac
     done
 
-    if [ -n "$NEW_BUILD_ARGS_TXT" ]; then
-        read -r -a BUILD_ARGS <<< "$NEW_BUILD_ARGS_TXT"
+    if $BUILD_ARGS_CHANGED; then
+        BUILD_ARGS_TXT=$NEW_BUILD_ARGS_TXT
     else
         BUILD_ARGS_TXT=$(recipe_build_args) \
             || die "could not read build_args from recipes/$RECIPE.yaml"
-        [ -z "$BUILD_ARGS_TXT" ] || mapfile -t BUILD_ARGS <<< "$BUILD_ARGS_TXT"
     fi
+    [ -z "$BUILD_ARGS_TXT" ] || mapfile -t BUILD_ARGS <<< "$BUILD_ARGS_TXT"
     [ ${#BUILD_ARGS[@]} -gt 0 ] || BUILD_ARGS=(--use-wheels)
 
     if [ -n "${REPLICA_PROFILE:-}" ] && [ -z "$REPLICA_CONTAINER" ]; then
