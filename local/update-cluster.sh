@@ -225,6 +225,10 @@ wait_replica() {  # wait_replica <worker>: its :$PORT serves 'local' within $TIM
     return 1
 }
 
+image_fp() {  # image_fp <node> <image id>: content fingerprint, as build-and-copy.sh compares stores
+    run_on "$1" docker image inspect "$2" 2>/dev/null | python3 "$REPO/docker/image_identity.py" 2>/dev/null || true
+}
+
 restart_replica() {  # restart_replica <worker> <expected image id>
     local w="$1" want="$2" before after out c id
     before=$(run_on "$w" systemctl show -p ActiveEnterTimestampMonotonic --value "$REPLICA_UNIT") || before=""
@@ -250,7 +254,8 @@ restart_replica() {  # restart_replica <worker> <expected image id>
 # new image there). With --restart-replica, restart a replica that lags, once
 # the head has been confirmed and that worker's checkout has moved.
 check_replicas() {
-    local w out rc c sid want
+    local w out rc c sid want back head_id
+    head_id=$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null) || head_id=""
     for w in "${WORKERS[@]}"; do
         rc=0; out=$(serving_container "$w") || rc=$?
         if [ "$rc" -eq 2 ]; then log "WARNING: cannot reach $w; its serving image was not checked"; continue; fi
@@ -260,6 +265,11 @@ check_replicas() {
         if [ -z "$want" ]; then log "WARNING: no $IMAGE image on $w; its serving image was not checked"; continue; fi
         if [ "$sid" = "$want" ]; then
             log "$w: $c runs the current $IMAGE ($sid)"
+            # A replica rollback points the worker's tag back at the old image,
+            # so the tag and the container agree while both lag the head.
+            if [ -n "$head_id" ] && [ "$want" != "$head_id" ] && [ "$(image_fp - "$head_id")" != "$(image_fp "$w" "$want")" ]; then
+                log "WARNING: $w's $IMAGE ($want) differs from this host's ($head_id) in content; the replica runs an image other than the head's"
+            fi
             continue
         fi
         log "WARNING: $w: $c runs $sid, but $IMAGE there is $want; restart it with: ssh $w sudo systemctl restart $REPLICA_UNIT"
@@ -273,18 +283,15 @@ check_replicas() {
             continue
         fi
         if restart_replica "$w" "$want"; then continue; fi
-        if [ -n "${SERVING[$w]:-}" ]; then
-            log "the replica on $w did not come up on the new image; putting ${SERVING[$w]} back as $IMAGE and restarting it"
-            run_on "$w" docker tag "${SERVING[$w]}" "$IMAGE" || log "WARNING: could not retag $IMAGE on $w"
-            run_on "$w" sudo -n systemctl restart "$REPLICA_UNIT" || log "WARNING: second restart of $REPLICA_UNIT on $w failed"
-            if wait_replica "$w"; then log "$w serves again on the old image"; else log "WARNING: $w is not serving after the second restart; see: ssh $w journalctl -u $REPLICA_UNIT"; fi
-            printf '\n[update-cluster] ERROR: the head is updated to %s, but the replica on %s is on the old image (%s); the new image failed there\n' \
-                "$(git rev-parse --short "$NEW_SHA")" "$w" "${SERVING[$w]}" >&2
-            exit 3
-        fi
-        log "WARNING: no pre-run image was recorded for $w, so $IMAGE there was not put back"
-        printf '\n[update-cluster] ERROR: the head is updated, but the replica on %s failed to restart on the new image; see: ssh %s journalctl -u %s\n' \
-            "$w" "$w" "$REPLICA_UNIT" >&2
+        # The image the replica ran just before this restart ($sid) is the
+        # fallback when no pre-run image was recorded (a run without a rebuild).
+        back="${SERVING[$w]:-$sid}"
+        log "the replica on $w did not come up on the new image; putting $back back as $IMAGE and restarting it"
+        run_on "$w" docker tag "$back" "$IMAGE" || log "WARNING: could not retag $IMAGE on $w"
+        run_on "$w" sudo -n systemctl restart "$REPLICA_UNIT" || log "WARNING: second restart of $REPLICA_UNIT on $w failed"
+        if wait_replica "$w"; then log "$w serves again on the old image"; else log "WARNING: $w is not serving after the second restart; see: ssh $w journalctl -u $REPLICA_UNIT"; fi
+        printf '\n[update-cluster] ERROR: the head is updated to %s, but the replica on %s is on the old image (%s); the new image failed there\n' \
+            "$(git rev-parse --short "$NEW_SHA")" "$w" "$back" >&2
         exit 3
     done
 }
@@ -301,9 +308,9 @@ check_pins() {
         [ -n "$line" ] || continue
         pkg="${line%%==*}" want="${line#*==}"
         if [ "$pkg" = "$line" ] || [ -z "$pkg" ] || [ -z "$want" ]; then
-            log "WARNING: ignoring malformed pin '$line' in local/image-pins.txt"; bad=1; continue
+            log "pin check failed: malformed line '$line' in local/image-pins.txt (expected pkg==version)"; bad=1; continue
         fi
-        got=$(docker run --rm --entrypoint python3 "$IMAGE:latest" -c "import importlib.metadata as m; print(m.version('$pkg'))" < /dev/null 2>/dev/null) || got=""
+        got=$(timeout 120 docker run --rm --entrypoint python3 "$IMAGE:latest" -c "import importlib.metadata as m; print(m.version('$pkg'))" < /dev/null 2>/dev/null) || got=""
         if [ "$got" != "$want" ]; then
             log "pin check failed: $pkg is '${got:-unknown}' in the built image, pinned to $want"
             bad=1
@@ -360,14 +367,21 @@ move_worker_checkouts() {
 # another tag, or that a container uses, is not deleted. Every failure is a
 # warning: pruning never fails a run.
 prune_keeps() {  # prune_keeps <node>: node "-" is this host
-    local node="$1" label out tags tag id sid n=0 protected=" " line
+    local node="$1" label out tags tag created id sid n=0 protected=" " line
     label=$(node_name "$node")
     [ "$KEEP" -gt 0 ] || return 0
     if ! out=$(run_on "$node" docker images --format '{{.Tag}} {{.ID}}' "$IMAGE"); then
         log "WARNING: could not list $IMAGE tags on $label; not pruning there"
         return 0
     fi
-    tags=$(awk '$1 ~ /^keep-[0-9]{8}-[0-9a-f]{7}$/ {print $1}' <<< "$out" | sort -r | uniq)
+    # Newest first by the image's Created time; the tag name breaks ties.
+    # Same-day tags would otherwise order by their hex id.
+    tags=""
+    while IFS= read -r tag; do
+        created=$(run_on "$node" docker image inspect -f '{{.Created}}' "$IMAGE:$tag" 2>/dev/null) || created=""
+        tags+="${created:-0} $tag"$'\n'
+    done < <(awk '$1 ~ /^keep-[0-9]{8}-[0-9a-f]{7}$/ {print $1}' <<< "$out" | sort -u)
+    tags=$(sort -r <<< "$tags" | awk 'NF {print $2}')
     [ -n "$tags" ] || return 0
     # Images that must stay: the tags that serve, the one just built, and
     # whatever any container (running or not) was created from.
@@ -377,7 +391,7 @@ prune_keeps() {  # prune_keeps <node>: node "-" is this host
     done
     if sid=$(serving_container "$node"); then protected+="${sid#* } "; fi
     [ -z "${NEW_ID:-}" ] || protected+="$NEW_ID "
-    if ! out=$(run_on "$node" bash -c 'docker ps -aq | xargs -r docker inspect -f "{{.Image}}"'); then
+    if ! out=$(run_on "$node" bash -c 'set -o pipefail; docker ps -aq | xargs -r docker inspect -f "{{.Image}}"'); then
         log "WARNING: could not list the containers on $label; not pruning there"
         return 0
     fi
@@ -456,16 +470,26 @@ if [ "$OLD_SHA" != "$NEW_SHA" ] && grep -qxF "recipes/$RECIPE.yaml" <<< "$CHANGE
 fi
 log "image rebuild: $NEED_IMAGE   model re-download: $GET_MODEL"
 
+NON_RUNTIME_RE='^(local/|\.github/|tests/|docs/|[^/]+\.md$)'
+SKIP_RESTART=false
+if [ "$OLD_SHA" != "$NEW_SHA" ] && ! $NEED_IMAGE && ! $GET_MODEL \
+        && [ -z "$(grep -vE "$NON_RUNTIME_RE" <<< "$CHANGED" || true)" ]; then
+    SKIP_RESTART=true
+    log "only local/, .github/, tests/, docs/ or top-level *.md files changed: no restart needed, only the checkouts move"
+    ! $RESTART_REPLICA || log "WARNING: --restart-replica is ignored, since nothing restarts"
+fi
+
 $CHECK_ONLY && exit 0
 
 # Changes that only touch tooling, tests or docs do not alter what the running
 # containers load (recipes, mods, Dockerfile inputs and scripts the unit runs
 # are all outside these paths), so move the checkouts and leave the server up.
 # --image or --model still takes the normal path.
-NON_RUNTIME_RE='^(local/|\.github/|tests/|docs/|[^/]+\.md$)'
-if [ "$OLD_SHA" != "$NEW_SHA" ] && ! $NEED_IMAGE && ! $GET_MODEL \
-        && [ -z "$(grep -vE "$NON_RUNTIME_RE" <<< "$CHANGED" || true)" ]; then
-    log "only local/, .github/, tests/, docs/ or top-level *.md files changed; moving the checkouts without restarting $UNIT"
+if $SKIP_RESTART; then
+    if ! $ASSUME_YES; then
+        read -r -p "Move the checkouts to $(git rev-parse --short "$NEW_SHA") without restarting $UNIT? [y/N] " ans || ans=""
+        [[ "$ans" == [yY]* ]] || { log "aborted"; exit 1; }
+    fi
     fast_forward
     rmdir "$ASIDE" 2> /dev/null || true
     move_worker_checkouts
@@ -624,10 +648,15 @@ if $NEED_IMAGE; then
         die "build failed; reverted the checkout and $IMAGE to the serving images; nothing was copied"
     fi
     check_pins || { revert; die "the built image does not match local/image-pins.txt; reverted. Nothing was copied or restarted. To accept the new version, edit local/image-pins.txt"; }
-    log "copying $IMAGE:latest to the workers"
-    if ! ./build-and-copy.sh -t "$IMAGE:latest" --no-build -c; then
-        revert
-        die "copy failed; reverted the checkout and $IMAGE to the serving images"
+    # With no workers, -c finds no hosts and exits 1, which would revert a good build.
+    if [ ${#WORKERS[@]} -gt 0 ]; then
+        log "copying $IMAGE:latest to the workers"
+        if ! ./build-and-copy.sh -t "$IMAGE:latest" --no-build -c; then
+            revert
+            die "copy failed; reverted the checkout and $IMAGE to the serving images"
+        fi
+    else
+        log "no worker nodes in .env; nothing to copy"
     fi
     NEW_ID=$(docker image inspect -f '{{.Id}}' "$IMAGE") || { revert; die "no $IMAGE image here after the build; reverted"; }
     log "built $IMAGE $NEW_ID"
@@ -653,7 +682,7 @@ fi
 # planned outage (lab silence; ended on exit, including after a rollback).
 SILENCE=""
 REPLICA_MINUTES=0
-$RESTART_REPLICA && REPLICA_MINUTES=$(( TIMEOUT / 60 ))
+$RESTART_REPLICA && REPLICA_MINUTES=$(( 2 * TIMEOUT / 60 ))  # a failed restart and its rollback each wait up to TIMEOUT
 end_silence() {
     [ -n "$SILENCE" ] || return 0
     # shellcheck disable=SC2086
