@@ -6,8 +6,8 @@
 #
 # Steps: fetch and show new commits; when the image is to be rebuilt, record
 # the image each node serves before changing anything; fast-forward main;
-# rebuild and copy the image (first tagging each node's serving image :prev,
-# plus a dated keep tag); optionally re-download the model; dry-run the unit's
+# tag each node's serving image :prev plus a dated keep tag; rebuild the image,
+# check the versions pinned in local/image-pins.txt, then copy it; optionally re-download the model; dry-run the unit's
 # command; restart the unit and wait for :8001 to answer with the `local`
 # alias, running the expected image. A failure after the fast-forward reverts
 # to the old commit and points each node's image tags back at the image it
@@ -285,6 +285,31 @@ check_replicas() {
     done
 }
 
+# Versions the built image must carry (local/image-pins.txt, one pkg==version per
+# line, # comments allowed). A mismatch stops the run before the copy, so a
+# changed version is accepted on purpose, by editing the file.
+check_pins() {
+    local file="$REPO/local/image-pins.txt" line pkg want got bad=0
+    [ -f "$file" ] || { log "no local/image-pins.txt; skipping the version check"; return 0; }
+    while IFS= read -r line; do
+        line="${line%%#*}"
+        line="${line//[[:space:]]/}"
+        [ -n "$line" ] || continue
+        pkg="${line%%==*}" want="${line#*==}"
+        if [ "$pkg" = "$line" ] || [ -z "$pkg" ] || [ -z "$want" ]; then
+            log "WARNING: ignoring malformed pin '$line' in local/image-pins.txt"; bad=1; continue
+        fi
+        got=$(docker run --rm --entrypoint python3 "$IMAGE:latest" -c "import importlib.metadata as m; print(m.version('$pkg'))" < /dev/null 2>/dev/null) || got=""
+        if [ "$got" != "$want" ]; then
+            log "pin check failed: $pkg is '${got:-unknown}' in the built image, pinned to $want"
+            bad=1
+        else
+            log "pin ok: $pkg==$got"
+        fi
+    done < "$file"
+    return $bad
+}
+
 # Keep tags (docker tag <id> $IMAGE:keep-YYYYMMDD-<id7>) accumulate, one per
 # node per image update. Retain the newest $KEEP per node and untag the rest,
 # except an image that something still uses. Only the tag is removed (plain
@@ -540,14 +565,26 @@ if $NEED_IMAGE; then
         [[ " ${KEEPS[*]} " == *" $keep "* ]] || KEEPS+=("$keep")
     done
     TAGGED_PREV=true
-    log "building and copying $IMAGE:latest: build-and-copy.sh ${BUILD_ARGS[*]}"
+    log "building $IMAGE:latest: build-and-copy.sh ${BUILD_ARGS[*]}"
     # -t with :latest, not the bare name: build-and-copy.sh copies with
     # `docker save "$IMAGE_TAG"`, and a bare name exports every tag, so a
     # worker's :prev and keep tags were replaced with this host's, and every
     # keep image was copied on each run.
-    if ! ./build-and-copy.sh -t "$IMAGE:latest" "${BUILD_ARGS[@]}" -c; then
+    #
+    # Build and copy are separate runs. Without -c, build-and-copy.sh resolves
+    # no hosts and copies nothing; the second run, with --no-build -c, takes its
+    # hosts from .env the same way the combined run did and never reaches the
+    # prebuilt-pull path (that needs NO_BUILD=false). This lets the pins be
+    # checked while no node has the new image.
+    if ! ./build-and-copy.sh -t "$IMAGE:latest" "${BUILD_ARGS[@]}"; then
         revert
-        die "build or copy failed; reverted the checkout and $IMAGE to the serving images"
+        die "build failed; reverted the checkout and $IMAGE to the serving images; nothing was copied"
+    fi
+    check_pins || { revert; die "the built image does not match local/image-pins.txt; reverted. Nothing was copied or restarted. To accept the new version, edit local/image-pins.txt"; }
+    log "copying $IMAGE:latest to the workers"
+    if ! ./build-and-copy.sh -t "$IMAGE:latest" --no-build -c; then
+        revert
+        die "copy failed; reverted the checkout and $IMAGE to the serving images"
     fi
     NEW_ID=$(docker image inspect -f '{{.Id}}' "$IMAGE") || { revert; die "no $IMAGE image here after the build; reverted"; }
     log "built $IMAGE $NEW_ID"
