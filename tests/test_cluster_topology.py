@@ -166,7 +166,8 @@ elif tool == "ssh" and "docker image inspect" in args[-1]:
         print("sha256:old" if "-F" in args else "sha256:current")
     else:
         image = json.loads(pathlib.Path(os.environ["TOPOLOGY_TEST_IMAGE"]).read_text())
-        image[0]["Config"]["Cmd"] = ["different-runtime"]
+        if "sha256:" in args[-1]:
+            image[0]["Config"]["Cmd"] = ["different-runtime"]
         print(json.dumps(image))
 elif tool == "ssh" and args[-1].startswith("docker ps"):
     sys.exit(1)
@@ -184,6 +185,8 @@ class IntegrationTests(unittest.TestCase):
             shutil.copy2(ROOT / name, self.root / name)
         (self.root / "docker").mkdir()
         shutil.copy2(ROOT / "docker/image_identity.py", self.root / "docker/image_identity.py")
+        # Archive validation has its own test (tests/test_image_archive.py).
+        (self.root / "docker/image_archive.py").write_text("import sys\nsys.exit(0)\n")
         self.bin = self.root / "bin"
         self.bin.mkdir()
         for tool in ("ssh", "docker", "rsync", "uvx", "sleep"):
@@ -220,7 +223,7 @@ class IntegrationTests(unittest.TestCase):
     def test_image_inspection_and_stream_use_same_routes(self):
         self.run_script("build-and-copy.sh", "--config", str(self.config), "--no-build", "-c", "--copy-parallel")
         calls = [call for call in self.calls() if call["tool"] == "ssh"]
-        self.assertEqual(len(calls), 9)
+        self.assertEqual(len(calls), 12)
         for call in calls:
             self.assert_route(call)
         self.assertEqual({call["args"][-2] for call in calls}, set(ORDER[1:]))
@@ -251,7 +254,7 @@ class IntegrationTests(unittest.TestCase):
                     permissions = [call for call in calls if call["tool"] == "ssh" and call not in inspections + streams]
                     copies = [call for call in calls if call["tool"] == "rsync"]
                     for group in (inspections, streams, permissions, copies):
-                        self.assertEqual(len(group), (count - 1) * (2 if group is inspections else 1))
+                        self.assertEqual(len(group), (count - 1) * (3 if group is inspections else 1))
                         destinations = {call["args"][-1].split(":", 1)[0] if call["tool"] == "rsync"
                                         else call["args"][-2] for call in group}
                         self.assertEqual(destinations, set(nodes[1:]))
