@@ -1,0 +1,5 @@
+# Packages the built image must contain, one pkg==version per line.
+# update-cluster.sh checks these after the build and before the copy, so an
+# image with a different version never reaches a node. To accept a new
+# version, edit the line here (in the fork) and rerun.
+instanttensor==0.2.3
