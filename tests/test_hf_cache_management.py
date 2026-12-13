@@ -210,6 +210,11 @@ def limited_symlink(src, dst, *args, **kwargs):
         raise OSError(code, os.strerror(code), str(dst))
     return original_symlink(src, dst, *args, **kwargs)
 os.symlink = limited_symlink
+# Python 3.10 pathlib binds os.symlink when it is imported, before this hook runs.
+import pathlib
+accessor = getattr(pathlib, "_NormalAccessor", None)
+if accessor is not None and hasattr(accessor, "symlink"):
+    accessor.symlink = staticmethod(limited_symlink)
 ''')
         self.env["PYTHONPATH"] = str(hook)
         self.env["TEST_NO_SYMLINK_ROOT"] = str(self.backup)
