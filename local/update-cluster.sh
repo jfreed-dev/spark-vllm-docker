@@ -15,17 +15,23 @@
 # it also restarts on them and exits non-zero. After a successful update,
 # every worker's checkout is moved to the same commit. In split mode a worker's
 # replica is not restarted, but from the copy on, its $IMAGE tag is the new
-# image, so a restart there picks it up.
+# image, so a restart there picks it up. A successful run then prunes each
+# node's old keep tags, retaining the newest --keep of them (default 3) and
+# never one that a tag, a container or the serving image still uses.
 #
 # Tracked in the fork as local/update-cluster.sh; the repo root holds an
 # untracked symlink to it (ignored through .git/info/exclude).
 #
 # Usage: ./update-cluster.sh [--yes] [--check] [--image] [--model] [--timeout SEC]
+#                            [--keep N] [--prune-only]
 #   --check     show pending upstream changes and exit
 #   --yes       skip the confirmation prompt
 #   --image     rebuild and copy the image even if no build inputs changed
 #   --model     re-download the model to every node (hf-download.sh -c)
 #   --timeout   seconds to wait for the server after a restart (default 1800)
+#   --keep      keep tags to retain per node when pruning (default 3; 0 disables)
+#   --prune-only  prune keep tags on every node and exit, before any git fetch;
+#               with --check, list what would be removed and remove nothing
 
 set -euo pipefail
 
@@ -59,6 +65,7 @@ PORT=8001
 IMAGE_PATHS_RE='^(docker/|Dockerfile|build-and-copy\.sh|wheels/|fastsafetensors.*\.patch)'
 
 ASSUME_YES=false CHECK_ONLY=false FORCE_IMAGE=false GET_MODEL=false TIMEOUT=1800
+KEEP=3 PRUNE_ONLY=false
 while [ $# -gt 0 ]; do
     case "$1" in
         --yes|-y)  ASSUME_YES=true ;;
@@ -66,11 +73,15 @@ while [ $# -gt 0 ]; do
         --image)   FORCE_IMAGE=true ;;
         --model)   GET_MODEL=true ;;
         --timeout) TIMEOUT="${2:?--timeout needs seconds}"; shift ;;
-        -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --keep)    KEEP="${2:?--keep needs a count}"; shift ;;
+        --prune-only) PRUNE_ONLY=true ;;
+        -h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
 done
+
+[[ "$KEEP" =~ ^[0-9]+$ ]] || { echo "--keep needs a non-negative integer, got '$KEEP'" >&2; exit 2; }
 
 log() { printf '\n[update-cluster] %s\n' "$*"; }
 die() { printf '\n[update-cluster] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -185,6 +196,60 @@ restart_and_wait() {  # restart_and_wait [expected image id]
         log "$c runs the expected image $id"
     fi
 }
+
+# Keep tags (docker tag <id> $IMAGE:keep-YYYYMMDD-<id7>) accumulate, one per
+# node per image update. Retain the newest $KEEP per node and untag the rest,
+# except an image that something still uses. Only the tag is removed (plain
+# `docker rmi <name:tag>`, never -f and never by ID), so an image that still has
+# another tag, or that a container uses, is not deleted. Every failure is a
+# warning: pruning never fails a run.
+prune_keeps() {  # prune_keeps <node>: node "-" is this host
+    local node="$1" label out tags tag id sid n=0 protected=" " line
+    label=$(node_name "$node")
+    [ "$KEEP" -gt 0 ] || return 0
+    if ! out=$(run_on "$node" docker images --format '{{.Tag}} {{.ID}}' "$IMAGE"); then
+        log "WARNING: could not list $IMAGE tags on $label; not pruning there"
+        return 0
+    fi
+    tags=$(awk '$1 ~ /^keep-[0-9]{8}-[0-9a-f]{7}$/ {print $1}' <<< "$out" | sort -r | uniq)
+    [ -n "$tags" ] || return 0
+    # Images that must stay: the tags that serve, the one just built, and
+    # whatever any container (running or not) was created from.
+    for tag in latest prev; do
+        id=$(run_on "$node" docker image inspect -f '{{.Id}}' "$IMAGE:$tag" 2>/dev/null) || id=""
+        [ -z "$id" ] || protected+="$id "
+    done
+    if sid=$(serving_container "$node"); then protected+="${sid#* } "; fi
+    [ -z "${NEW_ID:-}" ] || protected+="$NEW_ID "
+    if ! out=$(run_on "$node" bash -c 'docker ps -aq | xargs -r docker inspect -f "{{.Image}}"'); then
+        log "WARNING: could not list the containers on $label; not pruning there"
+        return 0
+    fi
+    while IFS= read -r line; do [ -z "$line" ] || protected+="$line "; done <<< "$out"
+    while IFS= read -r tag; do
+        n=$((n + 1))
+        [ "$n" -gt "$KEEP" ] || continue
+        id=$(run_on "$node" docker image inspect -f '{{.Id}}' "$IMAGE:$tag" 2>/dev/null) || id=""
+        if [ -z "$id" ]; then
+            log "WARNING: could not inspect $IMAGE:$tag on $label; leaving it"
+        elif [[ "$protected" == *" $id "* ]]; then
+            log "$label: keeping $IMAGE:$tag ($id is in use or is a current tag)"
+        elif $CHECK_ONLY; then
+            log "$label: would remove $IMAGE:$tag ($id)"
+        elif run_on "$node" docker rmi "$IMAGE:$tag" > /dev/null; then
+            log "$label: removed $IMAGE:$tag ($id)"
+        else
+            log "WARNING: could not remove $IMAGE:$tag on $label; run there: docker rmi $IMAGE:$tag"
+        fi
+    done <<< "$tags"
+}
+prune_all() { local n; for n in - "${WORKERS[@]}"; do prune_keeps "$n" || true; done; }
+
+if $PRUNE_ONLY; then
+    [ "$KEEP" -gt 0 ] || { log "--keep 0 disables pruning"; exit 0; }
+    prune_all
+    exit 0
+fi
 
 # 1. What changed upstream.
 [ "$(git rev-parse --abbrev-ref HEAD)" = main ] || die "not on main"
@@ -453,5 +518,8 @@ if [ -f local/update-cluster.sh ] && [ ! -L update-cluster.sh ]; then
     ln -sfn local/update-cluster.sh update-cluster.sh
     log "update-cluster.sh now links to local/update-cluster.sh"
 fi
-$TAGGED_PREV && log "previous images kept as $IMAGE:prev and ${KEEPS[*]}; keep tags are never pruned, so remove old ones with docker rmi on each node"
+if $TAGGED_PREV; then
+    log "previous images kept as $IMAGE:prev and ${KEEPS[*]}; older keep tags beyond the newest $KEEP are pruned (--keep 0 disables)"
+fi
+prune_all
 exit 0
