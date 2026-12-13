@@ -267,8 +267,13 @@ check_replicas() {
             log "$w: $c runs the current $IMAGE ($sid)"
             # A replica rollback points the worker's tag back at the old image,
             # so the tag and the container agree while both lag the head.
-            if [ -n "$head_id" ] && [ "$want" != "$head_id" ] && [ "$(image_fp - "$head_id")" != "$(image_fp "$w" "$want")" ]; then
-                log "WARNING: $w's $IMAGE ($want) differs from this host's ($head_id) in content; the replica runs an image other than the head's"
+            if [ -n "$head_id" ] && [ "$want" != "$head_id" ]; then
+                hfp=$(image_fp - "$head_id") wfp=$(image_fp "$w" "$want")
+                if [ -z "$hfp" ] || [ -z "$wfp" ]; then
+                    log "WARNING: could not fingerprint $IMAGE on this host or $w; the replica's image content was not compared"
+                elif [ "$hfp" != "$wfp" ]; then
+                    log "WARNING: $w's $IMAGE ($want) differs from this host's ($head_id) in content; the replica runs an image other than the head's"
+                fi
             fi
             continue
         fi
@@ -310,7 +315,8 @@ check_pins() {
         if [ "$pkg" = "$line" ] || [ -z "$pkg" ] || [ -z "$want" ]; then
             log "pin check failed: malformed line '$line' in local/image-pins.txt (expected pkg==version)"; bad=1; continue
         fi
-        got=$(timeout 120 docker run --rm --entrypoint python3 "$IMAGE:latest" -c "import importlib.metadata as m; print(m.version('$pkg'))" < /dev/null 2>/dev/null) || got=""
+        # -k: docker run proxies SIGTERM to the container instead of exiting.
+        got=$(timeout -k 10 120 docker run --rm --init --entrypoint python3 "$IMAGE:latest" -c "import importlib.metadata as m; print(m.version('$pkg'))" < /dev/null 2>/dev/null) || got=""
         if [ "$got" != "$want" ]; then
             log "pin check failed: $pkg is '${got:-unknown}' in the built image, pinned to $want"
             bad=1
@@ -374,14 +380,16 @@ prune_keeps() {  # prune_keeps <node>: node "-" is this host
         log "WARNING: could not list $IMAGE tags on $label; not pruning there"
         return 0
     fi
-    # Newest first by the image's Created time; the tag name breaks ties.
-    # Same-day tags would otherwise order by their hex id.
+    # Newest first by the tag's date (when the image stopped serving), then
+    # by the image's Created time as epoch seconds (Created carries mixed UTC
+    # offsets, so it is not compared as text), then by tag name.
     tags=""
     while IFS= read -r tag; do
         created=$(run_on "$node" docker image inspect -f '{{.Created}}' "$IMAGE:$tag" 2>/dev/null) || created=""
-        tags+="${created:-0} $tag"$'\n'
+        epoch=0; [ -z "$created" ] || epoch=$(date -d "$created" +%s 2>/dev/null) || epoch=0
+        tags+="${tag:5:8} ${epoch:-0} $tag"$'\n'
     done < <(awk '$1 ~ /^keep-[0-9]{8}-[0-9a-f]{7}$/ {print $1}' <<< "$out" | sort -u)
-    tags=$(sort -r <<< "$tags" | awk 'NF {print $2}')
+    tags=$(sort -k1,1r -k2,2nr -k3,3r <<< "$tags" | awk 'NF {print $3}')
     [ -n "$tags" ] || return 0
     # Images that must stay: the tags that serve, the one just built, and
     # whatever any container (running or not) was created from.
