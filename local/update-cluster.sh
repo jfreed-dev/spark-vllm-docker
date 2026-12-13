@@ -21,6 +21,10 @@
 # node's old keep tags, retaining the newest --keep of them (default 3) and
 # never one that a tag, a container or the serving image still uses.
 #
+# When every changed path is under local/, .github/, tests/ or docs/ (or is a
+# top-level *.md file) and no image rebuild is needed, the checkouts move to the
+# new commit and nothing restarts.
+#
 # Tracked in the fork as local/update-cluster.sh; the repo root holds an
 # untracked symlink to it (ignored through .git/info/exclude).
 #
@@ -83,7 +87,7 @@ while [ $# -gt 0 ]; do
         --keep)    KEEP="${2:?--keep needs a count}"; shift ;;
         --prune-only) PRUNE_ONLY=true ;;
         --restart-replica) RESTART_REPLICA=true ;;
-        -h|--help) sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -310,6 +314,45 @@ check_pins() {
     return $bad
 }
 
+ASIDE=""
+# Fast-forward main to $NEW_SHA. Untracked copies of files the new commit adds
+# (recipes restored by hand from the fork, say) would block it; when a copy
+# matches the commit, move it aside, and put it back if the update is reverted.
+fast_forward() {
+    local f
+    ASIDE=$(mktemp -d)
+    while IFS= read -r f; do
+        [ -n "$f" ] && git cat-file -e "$NEW_SHA:$f" 2>/dev/null || continue
+        if cmp -s "$f" <(git show "$NEW_SHA:$f"); then
+            mkdir -p "$ASIDE/$(dirname "$f")"
+            mv -- "$f" "$ASIDE/$f"
+            log "moved untracked $f aside (same as in $(git rev-parse --short "$NEW_SHA"))"
+        fi
+    done < <(git ls-files --others --exclude-standard)
+    if ! git merge --ff-only --quiet "$NEW_SHA"; then
+        [ -z "$(ls -A "$ASIDE")" ] || cp -a "$ASIDE/." "$REPO/"
+        die "fast-forward to $(git rev-parse --short "$NEW_SHA") failed (an untracked file that differs from the commit, or main has diverged from origin/main); nothing was changed"
+    fi
+}
+
+declare -A MOVED=()
+# Workers' checkouts. Their containers read recipes and scripts from them
+# (aria-spark2 runs the replica from its own), so move them to the same commit.
+# A worker whose checkout has local changes is reported and left alone.
+move_worker_checkouts() {
+    local w
+    for w in "${WORKERS[@]}"; do
+        # update-index --refresh first: a stale stat entry made reset --keep
+        # refuse with "not uptodate" on aria-spark2 on 2026-12-12.
+        if ssh "${SSH_OPTS[@]}" "$w" "cd $(printf '%q' "$REPO") && git fetch --quiet origin && { git update-index -q --refresh || true; } && git reset --quiet --keep $NEW_SHA"; then
+            log "$w checkout moved to $(git rev-parse --short "$NEW_SHA")"
+            MOVED[$w]=true
+        else
+            log "WARNING: could not move the $w checkout to $(git rev-parse --short "$NEW_SHA"); update it by hand"
+        fi
+    done
+}
+
 # Keep tags (docker tag <id> $IMAGE:keep-YYYYMMDD-<id7>) accumulate, one per
 # node per image update. Retain the newest $KEEP per node and untag the rest,
 # except an image that something still uses. Only the tag is removed (plain
@@ -414,6 +457,21 @@ fi
 log "image rebuild: $NEED_IMAGE   model re-download: $GET_MODEL"
 
 $CHECK_ONLY && exit 0
+
+# Changes that only touch tooling, tests or docs do not alter what the running
+# containers load (recipes, mods, Dockerfile inputs and scripts the unit runs
+# are all outside these paths), so move the checkouts and leave the server up.
+# --image or --model still takes the normal path.
+NON_RUNTIME_RE='^(local/|\.github/|tests/|docs/|[^/]+\.md$)'
+if [ "$OLD_SHA" != "$NEW_SHA" ] && ! $NEED_IMAGE && ! $GET_MODEL \
+        && [ -z "$(grep -vE "$NON_RUNTIME_RE" <<< "$CHANGED" || true)" ]; then
+    log "only local/, .github/, tests/, docs/ or top-level *.md files changed; moving the checkouts without restarting $UNIT"
+    fast_forward
+    rmdir "$ASIDE" 2> /dev/null || true
+    move_worker_checkouts
+    log "updated to $(git rev-parse --short HEAD) with no restart"
+    exit 0
+fi
 if [ "$OLD_SHA" = "$NEW_SHA" ] && ! $NEED_IMAGE && ! $GET_MODEL; then
     log "nothing to do"; exit 0
 fi
@@ -487,7 +545,6 @@ if ! $ASSUME_YES; then
     [[ "$ans" == [yY]* ]] || { log "aborted"; exit 1; }
 fi
 
-ASIDE=""
 TAGGED_PREV=false
 revert() {
     # Nothing here may exit: rollback calls revert from the right of `||`,
@@ -526,22 +583,8 @@ rollback() {
     die "update failed and the rollback did not come up either; see: journalctl -u $UNIT"
 }
 
-# 2. Fast-forward. Untracked copies of files the new commit adds (recipes
-# restored by hand from the fork, say) would block it; when a copy matches the
-# commit, move it aside, and put it back if the update is reverted.
-ASIDE=$(mktemp -d)
-while IFS= read -r f; do
-    [ -n "$f" ] && git cat-file -e "$NEW_SHA:$f" 2>/dev/null || continue
-    if cmp -s "$f" <(git show "$NEW_SHA:$f"); then
-        mkdir -p "$ASIDE/$(dirname "$f")"
-        mv -- "$f" "$ASIDE/$f"
-        log "moved untracked $f aside (same as in $(git rev-parse --short "$NEW_SHA"))"
-    fi
-done < <(git ls-files --others --exclude-standard)
-if ! git merge --ff-only --quiet "$NEW_SHA"; then
-    [ -z "$(ls -A "$ASIDE")" ] || cp -a "$ASIDE/." "$REPO/"
-    die "fast-forward to $(git rev-parse --short "$NEW_SHA") failed (an untracked file that differs from the commit, or main has diverged from origin/main); nothing was changed"
-fi
+# 2. Fast-forward.
+fast_forward
 
 # 3. Image. The running containers keep the old image, so this runs while
 # the current model still serves. Each node's serving image becomes its :prev,
@@ -627,20 +670,8 @@ restart_and_wait "${NEW_ID:-}" || rollback
 
 log "updated to $(git rev-parse --short HEAD)"
 
-# 7. Workers' checkouts. Their containers read recipes and scripts from them
-# (aria-spark2 runs the replica from its own), so move them to the same commit.
-# A worker whose checkout has local changes is reported and left alone.
-declare -A MOVED=()
-for w in "${WORKERS[@]}"; do
-    # update-index --refresh first: a stale stat entry made reset --keep
-    # refuse with "not uptodate" on aria-spark2 on 2026-12-12.
-    if ssh "${SSH_OPTS[@]}" "$w" "cd $(printf '%q' "$REPO") && git fetch --quiet origin && { git update-index -q --refresh || true; } && git reset --quiet --keep $NEW_SHA"; then
-        log "$w checkout moved to $(git rev-parse --short "$NEW_SHA")"
-        MOVED[$w]=true
-    else
-        log "WARNING: could not move the $w checkout to $(git rev-parse --short "$NEW_SHA"); update it by hand"
-    fi
-done
+# 7. Workers' checkouts.
+move_worker_checkouts
 
 check_replicas
 
