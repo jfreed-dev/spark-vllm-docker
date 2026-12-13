@@ -9,10 +9,13 @@
 # rebuild and copy the image (first tagging each node's serving image :prev,
 # plus a dated keep tag); optionally re-download the model; dry-run the unit's
 # command; restart the unit and wait for :8001 to answer with the `local`
-# alias. A failure after the fast-forward reverts to the old commit and the
-# :prev images; if the new version does not come up, it also restarts on them
-# and exits non-zero. After a successful update, every worker's checkout is
-# moved to the same commit.
+# alias, running the expected image. A failure after the fast-forward reverts
+# to the old commit and points each node's image tags back at the image it
+# served before the run; if the new version does not come up,
+# it also restarts on them and exits non-zero. After a successful update,
+# every worker's checkout is moved to the same commit. In split mode a worker's
+# replica is not restarted, but from the copy on, its $IMAGE tag is the new
+# image, so a restart there picks it up.
 #
 # Tracked in the fork as local/update-cluster.sh; the repo root holds an
 # untracked symlink to it (ignored through .git/info/exclude).
@@ -36,8 +39,21 @@ RECIPE_ARGS=() VLLM_ARGS=()
 # shellcheck disable=SC1091
 . "$LAB/active.env"
 : "${RECIPE:?active profile sets no RECIPE}" "${MODEL:?active profile sets no MODEL}"
-IMAGE=$(python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["container"])' "$REPO/recipes/$RECIPE.yaml" 2>/dev/null \
-    || sed -n 's/^container:[[:space:]]*//p' "$REPO/recipes/$RECIPE.yaml")
+recipe_image() {
+    python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["container"])' "$REPO/recipes/$RECIPE.yaml" 2>/dev/null \
+        || sed -n 's/^container:[[:space:]]*//p' "$REPO/recipes/$RECIPE.yaml"
+}
+# Build flags come from the recipe's build_args, as run-recipe.py passes them
+# (the vllm-node-b12x recipes set --exp-b12x). With no flags, build-and-copy.sh
+# pulls eugr's prebuilt image instead of building, so a recipe without
+# build_args gets --use-wheels: a local runner build from the published vLLM
+# wheels. The vllm-node image 7f570da (2026-12-01) was built that way: its
+# /workspace/build-metadata.yaml records default settings, and the
+# prebuilt-pull path never writes it.
+recipe_build_args() {
+    python3 -c 'import sys, yaml; print("\n".join(yaml.safe_load(open(sys.argv[1])).get("build_args") or []))' "$REPO/recipes/$RECIPE.yaml"
+}
+IMAGE=$(recipe_image)
 PORT=8001
 # Paths whose changes mean the image must be rebuilt.
 IMAGE_PATHS_RE='^(docker/|Dockerfile|build-and-copy\.sh|wheels/|fastsafetensors.*\.patch)'
@@ -76,12 +92,6 @@ run_on() {  # run_on <node> cmd...: here when node is "-", otherwise over ssh
     local node="$1"; shift
     if [ "$node" = - ]; then "$@"; else ssh "${SSH_OPTS[@]}" "$node" "$(printf '%q ' "$@")"; fi
 }
-on_all_nodes() {  # run a command here and on every worker; stop on the first failure
-    local n
-    for n in - "${WORKERS[@]}"; do
-        run_on "$n" "$@" || die "on $(node_name "$n"): '$*' failed"
-    done
-}
 
 serves_local() {  # serves_local <base url>: /v1/models lists the `local` alias
     curl -sf -m 5 "$1/v1/models" \
@@ -90,33 +100,45 @@ serves_local() {  # serves_local <base url>: /v1/models lists the `local` alias
 }
 
 # vLLM containers a node may run: the split replica's name from the lab's
-# replica profile, then the cluster name (head and tp2 worker).
-CLUSTER_CONTAINER="${CONTAINER_NAME:-vllm_node}"
+# replica profile, then the cluster name (head and tp2 worker), which a --name
+# in the active profile overrides.
+name_arg() {  # name_arg args...: the value after the last --name, if any
+    local i out=""
+    for ((i = 1; i <= $#; i++)); do
+        if [ "${!i}" = --name ]; then local j=$((i + 1)); out="${!j:-}"; fi
+    done
+    echo "$out"
+}
+CLUSTER_CONTAINER=$(name_arg "${RECIPE_ARGS[@]}")
+CLUSTER_CONTAINER="${CLUSTER_CONTAINER:-${CONTAINER_NAME:-vllm_node}}"
 REPLICA_CONTAINER=""
 if [ -n "${REPLICA_PROFILE:-}" ] && [ -f "$LAB/profiles/$REPLICA_PROFILE.env" ]; then
     # shellcheck disable=SC1090
-    REPLICA_CONTAINER=$(RECIPE_ARGS=(); . "$LAB/profiles/$REPLICA_PROFILE.env"
-        for ((i = 0; i < ${#RECIPE_ARGS[@]}; i++)); do
-            if [ "${RECIPE_ARGS[i]}" = --name ]; then echo "${RECIPE_ARGS[i + 1]:-}"; fi
-        done)
+    REPLICA_CONTAINER=$(RECIPE_ARGS=(); . "$LAB/profiles/$REPLICA_PROFILE.env"; name_arg "${RECIPE_ARGS[@]}")
 fi
 SERVING_CONTAINERS=()
 [ -z "$REPLICA_CONTAINER" ] || SERVING_CONTAINERS+=("$REPLICA_CONTAINER")
 SERVING_CONTAINERS+=("$CLUSTER_CONTAINER")
 
-serving_container() {  # serving_container <node>: prints "<name> <image id>" of its vLLM container
-    local c id
+serving_container() {  # serving_container <node>: prints "<name> <image id>" of its running vLLM container
+    # Returns 1 when none runs, and 2 when the node cannot be asked (ssh
+    # exits 255), so an unreachable worker is never read as an empty one.
+    local c out rc
     for c in "${SERVING_CONTAINERS[@]}"; do
-        if id=$(run_on "$1" docker container inspect -f '{{.Image}}' "$c" 2>/dev/null); then
-            echo "$c $id"
+        rc=0
+        out=$(run_on "$1" docker container inspect -f '{{.State.Running}} {{.Image}}' "$c" 2>/dev/null) || rc=$?
+        [ "$rc" -eq 255 ] && return 2
+        # An exited or created container is not serving.
+        if [ "$rc" -eq 0 ] && [ "${out%% *}" = true ]; then
+            echo "$c ${out#* }"
             return 0
         fi
     done
     return 1
 }
 
-wait_healthy() {
-    local deadline=$((SECONDS + TIMEOUT)) state
+wait_healthy() {  # wait_healthy <start>: the SECONDS value when the restart began
+    local start="$1" deadline=$((SECONDS + TIMEOUT)) state sub
     log "waiting up to ${TIMEOUT}s for :$PORT to serve 'local'"
     while [ $SECONDS -lt $deadline ]; do
         if serves_local "http://localhost:$PORT"; then
@@ -135,10 +157,33 @@ wait_healthy() {
     return 1
 }
 
-restart_and_wait() {
+active_since() { systemctl show -p ActiveEnterTimestampMonotonic --value "$UNIT"; }
+restart_and_wait() {  # restart_and_wait [expected image id]
+    local before want="${1:-}" c id start
+    before=$(active_since)
     start=$SECONDS
-    sudo systemctl restart "$UNIT"
-    wait_healthy
+    # Called from `restart_and_wait || ...`, where errexit is off, so every
+    # step checks its own status.
+    sudo systemctl restart "$UNIT" || { log "systemctl restart $UNIT failed"; return 1; }
+    # The unit stops the old container (ExecStopPost and ExecStartPre run
+    # launch-cluster.sh stop) before ExecStart, so whatever answers :$PORT
+    # from here on is the new container.
+    wait_healthy "$start" || return 1
+    if [ "$(active_since)" = "$before" ]; then
+        log "$UNIT did not restart (ActiveEnterTimestamp unchanged); the old server is still answering"
+        return 1
+    fi
+    if [ -n "$want" ]; then
+        if ! read -r c id < <(serving_container -); then
+            log "no ${SERVING_CONTAINERS[*]} container here after the restart"
+            return 1
+        fi
+        if [ "$id" != "$want" ]; then
+            log "$c runs $id, not the expected $want"
+            return 1
+        fi
+        log "$c runs the expected image $id"
+    fi
 }
 
 # 1. What changed upstream.
@@ -147,7 +192,9 @@ git diff --quiet && git diff --cached --quiet || die "tracked files have local c
 git fetch --quiet origin
 OLD_SHA=$(git rev-parse HEAD)
 NEW_SHA=$(git rev-parse origin/main)
-CHANGED=$(git diff --name-only "$OLD_SHA" "$NEW_SHA")
+# --no-renames: with rename detection, a renamed recipe would list only its
+# new path, and the recipe check below would miss the old one.
+CHANGED=$(git diff --name-only --no-renames "$OLD_SHA" "$NEW_SHA")
 
 if [ "$OLD_SHA" = "$NEW_SHA" ]; then
     log "main is up to date with origin/main ($(git rev-parse --short HEAD))"
@@ -160,6 +207,32 @@ fi
 
 NEED_IMAGE=$FORCE_IMAGE
 grep -qE "$IMAGE_PATHS_RE" <<< "$CHANGED" && NEED_IMAGE=true
+
+# The new commits may change the active recipe. A new container name would
+# leave the snapshot, :prev and the restart on different images, so stop
+# before changing anything. New build_args, including none at all, mean a
+# rebuild with them: the checkout still holds the old recipe until the
+# fast-forward, so the new flags are kept here.
+BUILD_ARGS_CHANGED=false
+NEW_BUILD_ARGS_TXT=""
+if [ "$OLD_SHA" != "$NEW_SHA" ] && grep -qxF "recipes/$RECIPE.yaml" <<< "$CHANGED"; then
+    git cat-file -e "$NEW_SHA:recipes/$RECIPE.yaml" 2>/dev/null \
+        || die "the new commits remove recipes/$RECIPE.yaml, which the active profile uses; nothing was changed"
+    NEW_IMAGE=$(git show "$NEW_SHA:recipes/$RECIPE.yaml" | python3 -c 'import sys, yaml; print(yaml.safe_load(sys.stdin).get("container", ""))') \
+        || die "could not read the new recipes/$RECIPE.yaml; nothing was changed"
+    if [ "$NEW_IMAGE" != "$IMAGE" ]; then
+        die "the new commits change recipe $RECIPE's container from '$IMAGE' to '${NEW_IMAGE:-none}'; update this image by hand"
+    fi
+    # Both sides one item per line, as recipe_build_args prints them.
+    NEW_BUILD_ARGS_TXT=$(git show "$NEW_SHA:recipes/$RECIPE.yaml" | python3 -c 'import sys, yaml; print("\n".join(yaml.safe_load(sys.stdin).get("build_args") or []))') \
+        || die "could not read build_args from the new recipes/$RECIPE.yaml; nothing was changed"
+    OLD_BUILD_ARGS_TXT=$(recipe_build_args) || die "could not read build_args from recipes/$RECIPE.yaml"
+    if [ "$NEW_BUILD_ARGS_TXT" != "$OLD_BUILD_ARGS_TXT" ]; then
+        log "the new commits change recipe $RECIPE's build_args from '${OLD_BUILD_ARGS_TXT//$'\n'/ }' to '${NEW_BUILD_ARGS_TXT//$'\n'/ }'; rebuilding with them"
+        BUILD_ARGS_CHANGED=true
+        NEED_IMAGE=true
+    fi
+fi
 log "image rebuild: $NEED_IMAGE   model re-download: $GET_MODEL"
 
 $CHECK_ONLY && exit 0
@@ -187,28 +260,34 @@ if $NEED_IMAGE; then
         case "$a" in -t|--tag|-t=*|--tag=*) die "the active profile overrides the image with $a; update this image by hand" ;; esac
     done
 
-    # Build flags come from the recipe's build_args, as run-recipe.py passes
-    # them (the vllm-node-b12x recipes set --exp-b12x). With no flags,
-    # build-and-copy.sh pulls eugr's prebuilt image instead of building, so a
-    # recipe without build_args gets --use-wheels: a local runner build from
-    # the published vLLM wheels. The serving vllm-node image, 7f570da
-    # (2026-12-01), was built that way: its /workspace/build-metadata.yaml
-    # records default settings, and the prebuilt-pull path never writes it.
-    BUILD_ARGS_TXT=$(python3 -c 'import sys, yaml; print("\n".join(yaml.safe_load(open(sys.argv[1])).get("build_args") or []))' "$REPO/recipes/$RECIPE.yaml") \
-        || die "could not read build_args from recipes/$RECIPE.yaml"
+    if $BUILD_ARGS_CHANGED; then
+        BUILD_ARGS_TXT=$NEW_BUILD_ARGS_TXT
+    else
+        BUILD_ARGS_TXT=$(recipe_build_args) \
+            || die "could not read build_args from recipes/$RECIPE.yaml"
+    fi
     [ -z "$BUILD_ARGS_TXT" ] || mapfile -t BUILD_ARGS <<< "$BUILD_ARGS_TXT"
     [ ${#BUILD_ARGS[@]} -gt 0 ] || BUILD_ARGS=(--use-wheels)
+
+    if [ -n "${REPLICA_PROFILE:-}" ] && [ -z "$REPLICA_CONTAINER" ]; then
+        die "REPLICA_PROFILE=$REPLICA_PROFILE is set, but $LAB/profiles/$REPLICA_PROFILE.env is missing or has no --name; cannot tell which container serves on the workers"
+    fi
 
     # A container that exists can still be one systemd is restarting on a bad
     # image, so this host's image counts only while :8001 serves `local`.
     serves_local "http://localhost:$PORT" \
         || die "this host's :$PORT does not serve 'local', so its image is not known to be good; get $UNIT serving before updating"
     read -r c id < <(serving_container -) \
-        || die "no ${SERVING_CONTAINERS[*]} container here although :$PORT serves; check what is serving"
+        || die "no running ${SERVING_CONTAINERS[*]} container here although :$PORT serves; check what is serving"
     SERVING[-]=$id
     log "this host: $c runs $id"
     for w in "${WORKERS[@]}"; do
-        if read -r c id < <(serving_container "$w"); then
+        # Without this, an unreachable worker reads as one with no container.
+        run_on "$w" true || die "cannot reach $w over ssh; nothing was changed"
+        rc=0; out=$(serving_container "$w") || rc=$?
+        [ "$rc" -eq 2 ] && die "lost ssh to $w while reading its container; nothing was changed"
+        if [ "$rc" -eq 0 ]; then
+            read -r c id <<< "$out"
             # A replica serves its own :8001; a cluster worker has no API and
             # rides on the head's check above.
             if [ "$c" != "$CLUSTER_CONTAINER" ] && ! serves_local "http://$w:$PORT"; then
@@ -226,27 +305,44 @@ if $NEED_IMAGE; then
 fi
 
 if ! $ASSUME_YES; then
-    read -r -p "Apply and restart $UNIT? :$PORT goes down for the model load. [y/N] " ans
+    read -r -p "Apply and restart $UNIT? :$PORT goes down for the model load. [y/N] " ans || ans=""
     [[ "$ans" == [yY]* ]] || { log "aborted"; exit 1; }
 fi
 
 ASIDE=""
 TAGGED_PREV=false
 revert() {
+    # Nothing here may exit: rollback calls revert from the right of `||`,
+    # where errexit applies, and must still go on to restart the head.
     log "reverting to $(git rev-parse --short "$OLD_SHA")"
-    git reset --quiet --hard "$OLD_SHA"
+    git reset --quiet --hard "$OLD_SHA" \
+        || log "WARNING: git reset --hard $OLD_SHA failed; the checkout may not be at the old commit"
     if [ -n "$ASIDE" ] && [ -n "$(ls -A "$ASIDE")" ]; then
-        cp -a "$ASIDE/." "$REPO/"
-        log "restored the untracked files moved aside"
+        if cp -a "$ASIDE/." "$REPO/"; then
+            log "restored the untracked files moved aside"
+        else
+            log "WARNING: could not restore the untracked files moved aside; they are in $ASIDE"
+        fi
     fi
     if $TAGGED_PREV; then
-        on_all_nodes docker tag "$IMAGE:prev" "$IMAGE"
+        # Point each node's $IMAGE and :prev at the image it served before
+        # the run (not at :prev, which the copy may have replaced on a
+        # worker, nor at the pre-run $IMAGE tag, which can be a bad image).
+        # A failure is reported, never fatal: in split mode a worker's tags
+        # have no bearing on the head serving.
+        log "pointing $IMAGE and $IMAGE:prev back at each node's serving image"
+        local n
+        for n in - "${WORKERS[@]}"; do
+            if ! { run_on "$n" docker tag "${SERVING[$n]}" "$IMAGE" && run_on "$n" docker tag "${SERVING[$n]}" "$IMAGE:prev"; }; then
+                log "WARNING: could not point $IMAGE and $IMAGE:prev back at ${SERVING[$n]} on $(node_name "$n"); run there: docker tag ${SERVING[$n]} $IMAGE; docker tag ${SERVING[$n]} $IMAGE:prev"
+            fi
+        done
     fi
 }
 
 rollback() {
     revert
-    if restart_and_wait; then
+    if restart_and_wait "${SERVING[-]:-}"; then
         die "update failed; rolled back and the previous version is serving"
     fi
     die "update failed and the rollback did not come up either; see: journalctl -u $UNIT"
@@ -291,11 +387,17 @@ if $NEED_IMAGE; then
         [[ " ${KEEPS[*]} " == *" $keep "* ]] || KEEPS+=("$keep")
     done
     TAGGED_PREV=true
-    log "building and copying $IMAGE: build-and-copy.sh ${BUILD_ARGS[*]}"
-    if ! ./build-and-copy.sh -t "$IMAGE" "${BUILD_ARGS[@]}" -c; then
+    log "building and copying $IMAGE:latest: build-and-copy.sh ${BUILD_ARGS[*]}"
+    # -t with :latest, not the bare name: build-and-copy.sh copies with
+    # `docker save "$IMAGE_TAG"`, and a bare name exports every tag, so a
+    # worker's :prev and keep tags were replaced with this host's, and every
+    # keep image was copied on each run.
+    if ! ./build-and-copy.sh -t "$IMAGE:latest" "${BUILD_ARGS[@]}" -c; then
         revert
         die "build or copy failed; reverted the checkout and $IMAGE to the serving images"
     fi
+    NEW_ID=$(docker image inspect -f '{{.Id}}' "$IMAGE") || { revert; die "no $IMAGE image here after the build; reverted"; }
+    log "built $IMAGE $NEW_ID"
 fi
 
 # 4. Model.
@@ -329,7 +431,7 @@ if [ -x "$LAB/lab" ]; then
     trap end_silence EXIT
 fi
 log "restarting $UNIT"
-restart_and_wait || rollback
+restart_and_wait "${NEW_ID:-}" || rollback
 
 log "updated to $(git rev-parse --short HEAD)"
 
@@ -337,7 +439,9 @@ log "updated to $(git rev-parse --short HEAD)"
 # (aria-spark2 runs the replica from its own), so move them to the same commit.
 # A worker whose checkout has local changes is reported and left alone.
 for w in "${WORKERS[@]}"; do
-    if ssh "${SSH_OPTS[@]}" "$w" "cd $(printf '%q' "$REPO") && git fetch --quiet origin && git reset --quiet --keep $NEW_SHA"; then
+    # update-index --refresh first: a stale stat entry made reset --keep
+    # refuse with "not uptodate" on aria-spark2 on 2026-12-12.
+    if ssh "${SSH_OPTS[@]}" "$w" "cd $(printf '%q' "$REPO") && git fetch --quiet origin && { git update-index -q --refresh || true; } && git reset --quiet --keep $NEW_SHA"; then
         log "$w checkout moved to $(git rev-parse --short "$NEW_SHA")"
     else
         log "WARNING: could not move the $w checkout to $(git rev-parse --short "$NEW_SHA"); update it by hand"
