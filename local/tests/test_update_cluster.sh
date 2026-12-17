@@ -41,7 +41,7 @@ make_fakes() {  # make_fakes <bindir> <safedir>
     mkdir -p "$bin" "$safe"
     for t in bash git python3 sed awk sort uniq cut grep date mkdir mv cp ls rm rmdir cat cmp \
              mktemp dirname basename xargs tr head tail printf env readlink ln touch chmod wc \
-             tee id true false test expr timeout; do
+             tee id true false test expr timeout flock; do
         ln -sf "$(command -v "$t")" "$safe/$t" 2>/dev/null || true
     done
 
@@ -277,6 +277,7 @@ run_uc() {  # run_uc <args...>: run the script under env -i; sets RC, output in 
         FAKE_RMI_FAIL="${FAKE_RMI_FAIL:-}" FAKE_BUILD_FAIL="${FAKE_BUILD_FAIL:-}" \
         FAKE_RESTART_FAIL="${FAKE_RESTART_FAIL:-}" FAKE_PS_FAIL="${FAKE_PS_FAIL:-}" \
         FAKE_REPLICA_BREAKS="${FAKE_REPLICA_BREAKS:-}" FAKE_CHECKOUT_FAIL="${FAKE_CHECKOUT_FAIL:-}" \
+        UPDATE_CLUSTER_NOW="${UPDATE_CLUSTER_NOW:-1200}" UPDATE_CLUSTER_LOCK="$T/update-cluster.lock" \
         bash "$T/work/local/update-cluster.sh" "$@" < /dev/null > "$T/out" 2>&1 || RC=$?
     CALLS="$export_state/calls.log"
 }
@@ -570,6 +571,82 @@ case_skip_restart_confirmation_and_check() {
     check "no ssh checkout move" hasnt 'ssh 10.0.0.2 cd ' "$CALLS"
 }
 
+# ------------------------------------------------------------- guards
+case_trial_profile_refuses() {
+    new_env trial
+    echo 'LAUNCHER=bin/launch-trial.sh' >> "$T/lab/active.env"
+    push_commit recipes/other.yaml "container: x"
+    local before; before=$(git -C "$T/work" rev-parse HEAD)
+    run_uc --yes
+    check "exit 1" test "$RC" -eq 1
+    check "names the trial profile" has 'refusing to update: the active profile sets LAUNCHER=bin/launch-trial.sh' "$T/out"
+    check "checkout not moved" test "$(git -C "$T/work" rev-parse HEAD)" = "$before"
+    check "no build" hasnt 'build-and-copy' "$CALLS"
+    check "no restart" hasnt 'systemctl\[.*\] restart' "$CALLS"
+}
+
+case_trial_replica_profile_refuses() {
+    new_env trial-replica
+    echo 'LAUNCHER=bin/launch-trial.sh' >> "$T/lab/profiles/replica.env"
+    push_commit recipes/other.yaml "container: x"
+    run_uc --yes
+    check "exit 1" test "$RC" -eq 1
+    check "names the replica profile" has 'replica profile replica sets LAUNCHER=bin/launch-trial.sh' "$T/out"
+    check "no restart" hasnt 'systemctl\[.*\] restart' "$CALLS"
+}
+
+case_check_reports_guards() {
+    new_env check-guards
+    echo 'LAUNCHER=bin/launch-trial.sh' >> "$T/lab/active.env"
+    UPDATE_CLUSTER_NOW=0330 run_uc --check
+    check "--check still exits 0" test "$RC" -eq 0
+    check "--check reports the trial profile" has 'would refuse to run now: the active profile sets LAUNCHER' "$T/out"
+    check "--check reports the window" has 'would refuse to run now: it is inside the 0320-0415' "$T/out"
+}
+
+case_quiet_window_refuses() {
+    new_env quiet
+    push_commit recipes/other.yaml "container: x"
+    local before; before=$(git -C "$T/work" rev-parse HEAD)
+    UPDATE_CLUSTER_NOW=0320 run_uc --yes
+    check "03:20 refuses" test "$RC" -eq 1
+    check "says why" has 'refusing to update: it is inside the 0320-0415 no-restart window' "$T/out"
+    check "checkout not moved" test "$(git -C "$T/work" rev-parse HEAD)" = "$before"
+    UPDATE_CLUSTER_NOW=0414 run_uc --yes
+    check "04:14 refuses" test "$RC" -eq 1
+    UPDATE_CLUSTER_NOW=0330 run_uc --prune-only
+    check "--prune-only runs inside the window" test "$RC" -eq 0
+    UPDATE_CLUSTER_NOW=0415 run_uc --yes
+    check "04:15 runs" test "$RC" -eq 0
+    check "04:15 restarts" has 'systemctl\[head\] restart aria-vllm-recipe' "$CALLS"
+}
+
+case_replica_dry_run_failure_reverts() {
+    new_env replica-dry-run
+    printf '#!/bin/bash\n[ -n "${LAB_PROFILE:-}" ] && exit 1\nexit 0\n' > "$T/lab/bin/serve-cluster.sh"
+    push_commit recipes/other.yaml "container: x"
+    local before; before=$(git -C "$T/work" rev-parse HEAD)
+    run_uc --yes
+    check "exit 1" test "$RC" -eq 1
+    check "names the replica profile" has 'dry run of replica profile replica failed' "$T/out"
+    check "checkout reverted" test "$(git -C "$T/work" rev-parse HEAD)" = "$before"
+    check "no restart" hasnt 'systemctl\[.*\] restart' "$CALLS"
+}
+
+case_concurrent_run_refused() {
+    new_env lock
+    if ! command -v flock > /dev/null 2>&1; then ok; return; fi  # no flock here: the script skips the lock
+    flock -n "$T/update-cluster.lock" sleep 5 &
+    local holder=$!
+    sleep 0.5
+    run_uc --yes
+    check "second run refused" test "$RC" -eq 1
+    check "says the lock is held" has 'another update-cluster.sh run holds' "$T/out"
+    kill "$holder" 2> /dev/null; wait "$holder" 2> /dev/null
+    run_uc --check
+    check "--check ignores the lock" test "$RC" -eq 0
+}
+
 CASES=(prune_retains_and_skips_protected prune_only_check_removes_nothing replica_report
        restart_replica_success restart_replica_failure_rolls_back pin_mismatch_reverts_before_copy
        local_only_change_skips_restart runtime_change_restarts
@@ -577,7 +654,9 @@ CASES=(prune_retains_and_skips_protected prune_only_check_removes_nothing replic
        checkout_move_failure_blocks_replica_restart head_restart_failure_rolls_back recipe_changes
        restart_replica_without_rebuild_rolls_back replica_that_fails_to_start
        replica_lagging_the_head_warns silence_covers_replica_restart single_node_skips_copy
-       malformed_pin_fails_the_gate skip_restart_confirmation_and_check)
+       malformed_pin_fails_the_gate skip_restart_confirmation_and_check
+       trial_profile_refuses trial_replica_profile_refuses check_reports_guards
+       quiet_window_refuses replica_dry_run_failure_reverts concurrent_run_refused)
 [ $# -eq 0 ] || CASES=("$@")
 for c in "${CASES[@]}"; do
     echo "== $c"
