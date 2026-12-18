@@ -25,6 +25,12 @@
 # top-level *.md file) and no image rebuild is needed, the checkouts move to the
 # new commit and nothing restarts.
 #
+# Before it fetches anything, a run refuses when another run holds the lock,
+# when the active or replica lab profile sets LAUNCHER (a lab trial, which
+# neither the dry run nor a rollback can bring back), or inside the
+# 03:20-04:15 no-restart window (UPDATE_CLUSTER_QUIET; empty disables). --check
+# reports these instead. The replica profile is dry-run with the unit's.
+#
 # Tracked in the fork as local/update-cluster.sh; the repo root holds an
 # untracked symlink to it (ignored through .git/info/exclude).
 #
@@ -87,7 +93,7 @@ while [ $# -gt 0 ]; do
         --keep)    KEEP="${2:?--keep needs a count}"; shift ;;
         --prune-only) PRUNE_ONLY=true ;;
         --restart-replica) RESTART_REPLICA=true ;;
-        -h|--help) sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -97,6 +103,49 @@ done
 
 log() { printf '\n[update-cluster] %s\n' "$*"; }
 die() { printf '\n[update-cluster] ERROR: %s\n' "$*" >&2; exit 1; }
+
+# Guards, checked before anything is fetched or changed.
+#
+# One run at a time. flock is in util-linux on the Sparks; where it is missing
+# (macOS test runs) the lock is skipped.
+if ! $CHECK_ONLY && command -v flock > /dev/null 2>&1; then
+    UPDATE_LOCK="${UPDATE_CLUSTER_LOCK:-/tmp/update-cluster.$(id -u).lock}"
+    exec 9> "$UPDATE_LOCK"
+    flock -n 9 || die "another update-cluster.sh run holds $UPDATE_LOCK; wait for it to finish"
+fi
+# A lab trial profile sets LAUNCHER (its own start script) instead of a recipe
+# run-recipe.sh can start, so the dry run below proves nothing for it and a
+# rollback restarts into the same trial. Refuse until production is swapped
+# back to a recipe profile.
+profile_launcher() {  # profile_launcher <profile file>: its LAUNCHER, if any
+    # shellcheck disable=SC2016  # expanded by the child bash
+    bash -c 'LAUNCHER="" RECIPE_ARGS=() VLLM_ARGS=(); . "$1" > /dev/null 2>&1; printf "%s" "${LAUNCHER:-}"' _ "$1"
+}
+GUARD_PROBLEMS=()
+[ -z "${LAUNCHER:-}" ] || GUARD_PROBLEMS+=("the active profile sets LAUNCHER=$LAUNCHER (a lab trial); swap production back to a recipe profile first")
+if [ -n "${REPLICA_PROFILE:-}" ] && [ -f "$LAB/profiles/$REPLICA_PROFILE.env" ]; then
+    REPLICA_LAUNCHER=$(profile_launcher "$LAB/profiles/$REPLICA_PROFILE.env")
+    [ -z "$REPLICA_LAUNCHER" ] || GUARD_PROBLEMS+=("replica profile $REPLICA_PROFILE sets LAUNCHER=$REPLICA_LAUNCHER (a lab trial)")
+fi
+# No restarts in the lab's no-swap window around Turnstone's 04:00 job
+# (spark-model-lab labkit/swap.py, QUIET_START to QUIET_END). HHMM-HHMM in local
+# time; an empty UPDATE_CLUSTER_QUIET turns the check off.
+QUIET="${UPDATE_CLUSTER_QUIET-0320-0415}"
+NOW_HHMM="${UPDATE_CLUSTER_NOW:-$(date +%H%M)}"
+if [ -n "$QUIET" ] && ! $PRUNE_ONLY; then
+    q_start=${QUIET%-*} q_end=${QUIET#*-}
+    if [ $((10#$NOW_HHMM)) -ge $((10#$q_start)) ] && [ $((10#$NOW_HHMM)) -lt $((10#$q_end)) ]; then
+        GUARD_PROBLEMS+=("it is inside the $QUIET no-restart window (Turnstone's 04:00 job); run it after ${q_end:0:2}:${q_end:2:2}")
+    fi
+fi
+if [ ${#GUARD_PROBLEMS[@]} -gt 0 ] && ! $PRUNE_ONLY; then
+    if $CHECK_ONLY; then
+        for p in "${GUARD_PROBLEMS[@]}"; do log "WARNING: an update would refuse to run now: $p"; done
+    else
+        for p in "${GUARD_PROBLEMS[@]:1}"; do log "also: $p"; done
+        die "refusing to update: ${GUARD_PROBLEMS[0]}"
+    fi
+fi
 
 cd "$REPO"
 
@@ -684,6 +733,15 @@ log "dry run of the unit's command"
 if ! "$LAB/bin/serve-cluster.sh" --dry-run > /dev/null; then
     revert
     die "dry run failed against the new recipe; reverted, and the running server was not touched"
+fi
+# The replica runs its own profile; check it against the new recipes too, here,
+# since the workers' checkouts only move after the head is confirmed.
+if [ -n "${REPLICA_PROFILE:-}" ] && [ -f "$LAB/profiles/$REPLICA_PROFILE.env" ]; then
+    log "dry run of the replica profile ($REPLICA_PROFILE)"
+    if ! LAB_PROFILE="$LAB/profiles/$REPLICA_PROFILE.env" "$LAB/bin/serve-cluster.sh" --dry-run > /dev/null; then
+        revert
+        die "dry run of replica profile $REPLICA_PROFILE failed against the new recipe; reverted, and no server was touched"
+    fi
 fi
 
 # 6. Restart and confirm, with Helios' lane and restart alerts silenced for the
